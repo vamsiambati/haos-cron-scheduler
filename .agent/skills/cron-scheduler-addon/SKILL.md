@@ -46,7 +46,7 @@ When creating or updating a **`command`** job (`Runtime: Python 3` or `Bash`):
 3. **Home Assistant Triggers**:
    - Entity state synced every run: `binary_sensor.cron_scheduler_<slug>` (`on`/`off`) and `sensor.cron_scheduler_<slug>`.
    - Event fired on match: `cron_scheduler_triggered` (or custom `ha_event_name`) with `job_id`, `job_name`, `job_slug`, `status`, `matched`, `summary`, `target`, `excerpt`, and `timestamp`.
-4. **Example Script**: See [showtime_playwright_watch.py](./examples/showtime_playwright_watch.py) for a ready-to-paste Playwright + JSON-contract script. Never add CAPTCHA solving. For Cloudflare 403s on pages that load in Postman (e.g. BookMyShow), use an `http` job with `http_client: "node"`; otherwise detect challenge pages and return `matched: false` with a clear status summary.
+4. **Example Script**: See [showtime_playwright_watch.py](./examples/showtime_playwright_watch.py) for a ready-to-paste Playwright + JSON-contract script. Never add CAPTCHA solving. For Cloudflare 403s on pages that load in Postman (e.g. BookMyShow), use an `http` job with `render_js: false` (the default `http_client` "auto" uses Node.js, and blocked httpx fetches retry with Node.js; render_js fetches are not retried); otherwise detect challenge pages and return `matched: false` with a clear status summary.
 
 ## Development & Verification Workflow
 

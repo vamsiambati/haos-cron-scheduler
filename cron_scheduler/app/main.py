@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
@@ -72,8 +72,13 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", include_in_schema=False)
-    async def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    async def index() -> HTMLResponse:
+        # Version the asset URLs and disable caching of the page so browsers (and HA Ingress) never pair
+        # a new index.html with a stale app.js after an add-on update.
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        for asset in ("static/app.js", "static/styles.css"):
+            html = html.replace(f'"{asset}"', f'"{asset}?v={__version__}"')
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     def _with_running_state(job: dict) -> dict:
         return {**job, "is_running": engine.is_running(job["id"])}

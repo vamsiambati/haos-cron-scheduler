@@ -43,11 +43,11 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
         {
             "id": "bms_movie_example",
             "name": "Movie Showtime Watch (BookMyShow Example)",
-            "badge": "Example (Cloudflare Note)",
-            "summary": "Pre-filled Avengers Doomsday Dolby Cinema check every 5m. Note: in.bookmyshow.com enforces Cloudflare anti-bot protection (HTTP 403) which is surfaced as 'blocked'.",
+            "badge": "Node.js Client",
+            "summary": "Pre-filled Avengers Doomsday Dolby Cinema check every 5m. in.bookmyshow.com is behind Cloudflare, so this fetches the server-rendered page with the Node.js client (no headless browser).",
             "payload": {
                 "name": "Avengers Doomsday - Dolby Cinema",
-                "description": "Checks every 5 minutes for Dolby Cinema availability. Note: Cloudflare-gated pages return 'blocked' status without bypassing anti-bot checks.",
+                "description": "Checks every 5 minutes for Dolby Cinema availability using the Node.js HTTP client.",
                 "enabled": False,
                 "job_type": "http",
                 "cron_expr": "*/5 * * * *",
@@ -55,8 +55,8 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "config": {
                     "url": "https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261217",
                     "method": "GET",
-                    "render_js": True,
-                    "wait_ms": 2500,
+                    "render_js": False,
+                    "http_client": "node",
                     "css_selector": "",
                     "match_mode": "contains_all",
                     "match_value": "Avengers, Doomsday, DOLBY CINEMA",

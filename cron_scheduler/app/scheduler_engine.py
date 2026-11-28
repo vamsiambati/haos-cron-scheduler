@@ -436,12 +436,57 @@ class JobExecutor:
         data = base64.b64decode(result.get("body_b64") or "")
         return int(result["status"]), resp_headers, _decode_body(data, resp_headers.get("content-type", ""))
 
-    async def _fetch_plain(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
-        """Non-browser fetch using the job's chosen HTTP client (httpx by default, or node)."""
-        client = str(cfg.get("http_client") or "httpx").lower()
+    @staticmethod
+    def _plain_client(cfg: Dict[str, Any]) -> str:
+        """Resolve the job's non-browser HTTP client.
+
+        An explicit "httpx" or "node" is honoured. Anything else ("auto", unset, or the retired "curl")
+        uses Node.js when a binary is available, since Cloudflare accepts Node's TLS fingerprint on sites
+        where it rejects Python's (notably with the older OpenSSL in the add-on container).
+        """
+        client = str(cfg.get("http_client") or "").strip().lower()
+        if client in ("httpx", "node"):
+            return client
+        return "node" if find_node_binary() else "httpx"
+
+    async def _fetch_for_job(
+        self, cfg: Dict[str, Any], use_js: bool = False
+    ) -> Tuple[int, Mapping[str, str], str, str]:
+        """Fetch a job's URL and return (status, headers, text, via).
+
+        `via` names the fetcher that produced the response for run summaries. Plain fetches only:
+        - "auto" resolves to Node.js; if Node itself fails, the job falls back to httpx.
+        - an httpx response that is a Cloudflare/anti-bot block page is retried once with Node.js, which
+          is what makes Postman-reachable pages (e.g. BookMyShow) work. Both return the server's HTML.
+        Render-JS (headless Chromium) results are never swapped for a non-rendered Node fetch, since that
+        would feed different content into change detection and negative keyword checks.
+        """
+        if use_js:
+            status_code, headers, text = await self._fetch_playwright(cfg)
+            return status_code, headers, text, "JS"
+
+        explicit = str(cfg.get("http_client") or "").strip().lower() in ("httpx", "node")
+        client = self._plain_client(cfg)
         if client == "node":
-            return await self._fetch_node(cfg)
-        return await self._fetch_httpx(cfg)
+            try:
+                status_code, headers, text = await self._fetch_node(cfg)
+                return status_code, headers, text, "node"
+            except Exception as exc:
+                if explicit:
+                    raise
+                logger.warning("Node.js fetch of %s failed (%s); falling back to httpx", cfg.get("url"), exc)
+                status_code, headers, text = await self._fetch_httpx(cfg)
+                return status_code, headers, text, "httpx, after node failed"
+
+        status_code, headers, text = await self._fetch_httpx(cfg)
+        if is_antibot_response(status_code, headers, text)[0] and find_node_binary():
+            logger.info("httpx fetch of %s was blocked by anti-bot protection; retrying with Node.js", cfg.get("url"))
+            try:
+                status_code, headers, text = await self._fetch_node(cfg)
+                return status_code, headers, text, "node, after httpx was blocked"
+            except Exception as exc:  # keep the original blocked response
+                logger.warning("Node.js retry failed: %s", exc)
+        return status_code, headers, text, "httpx"
 
     @staticmethod
     def _fetch_playwright_sync(cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
@@ -506,17 +551,19 @@ class JobExecutor:
         url = (cfg.get("url") or "").strip()
         use_js = bool(cfg.get("render_js", False))
         try:
-            if use_js:
-                status_code, headers, raw_text = await self._fetch_playwright(cfg)
-            else:
-                status_code, headers, raw_text = await self._fetch_plain(cfg)
+            status_code, headers, raw_text, via = await self._fetch_for_job(cfg, use_js)
 
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
+                if use_js:
+                    block_reason += (
+                        ". Headless Chromium is commonly blocked; if the page is server-rendered, turn off"
+                        " Render JavaScript so the Node.js client is used."
+                    )
                 return ExecutionResult(
                     status="blocked",
                     matched=False,
-                    summary=block_reason,
+                    summary=f"[{via}] {block_reason}",
                     output_excerpt=raw_text[:1000],
                     error=block_reason,
                     target=url,
@@ -542,11 +589,10 @@ class JobExecutor:
                 case_sensitive=bool(cfg.get("case_sensitive", False)),
                 prev_hash=job.get("last_hash"),
             )
-            prefix = "[JS] " if use_js else ("[node] " if str(cfg.get("http_client") or "").lower() == "node" else "")
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,
-                summary=f"{prefix}{summary}",
+                summary=f"[{via}] {summary}",
                 output_excerpt=extracted_text[:2000],
                 content_hash=content_hash,
                 target=url,
@@ -564,13 +610,13 @@ class JobExecutor:
         cfg = job.get("config") or {}
         url = (cfg.get("url") or "").strip()
         try:
-            status_code, headers, raw_text = await self._fetch_plain(cfg)
+            status_code, headers, raw_text, via = await self._fetch_for_job(cfg)
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
                 return ExecutionResult(
                     status="blocked",
                     matched=False,
-                    summary=block_reason,
+                    summary=f"[{via}] {block_reason}",
                     output_excerpt=raw_text[:1000],
                     error=block_reason,
                     target=url,
@@ -588,7 +634,7 @@ class JobExecutor:
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,
-                summary=summary,
+                summary=f"[{via}] {summary}",
                 output_excerpt=json.dumps(extracted, indent=2, default=str)[:2000],
                 content_hash=content_hash,
                 target=url,

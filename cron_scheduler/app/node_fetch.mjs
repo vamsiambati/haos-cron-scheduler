@@ -15,8 +15,12 @@ function readStdin() {
   });
 }
 
+// Headers that must not follow a redirect to a different origin (matches httpx/browser behaviour).
+const CROSS_ORIGIN_STRIP = new Set(["authorization", "cookie", "proxy-authorization"]);
+
 function decompress(buf, encoding) {
   const enc = (encoding || "").trim().toLowerCase();
+  if (buf.length === 0) return buf;
   if (enc === "gzip" || enc === "x-gzip") return zlib.gunzipSync(buf);
   if (enc === "deflate") {
     try { return zlib.inflateSync(buf); } catch { return zlib.inflateRawSync(buf); }
@@ -48,7 +52,7 @@ async function main() {
   let body = opts.body || null;
   const timeoutMs = opts.timeout_ms || 25000;
   const maxRedirects = opts.max_redirects ?? 10;
-  const baseHeaders = {
+  let baseHeaders = {
     "Accept-Encoding": "gzip, deflate, br",
     Connection: "keep-alive",
     ...(opts.headers || {}),
@@ -59,14 +63,27 @@ async function main() {
     const { res, raw } = await requestOnce(url, method, headers, body, timeoutMs);
     const location = res.headers.location;
     if (location && [301, 302, 303, 307, 308].includes(res.statusCode) && hop < maxRedirects) {
-      url = new URL(location, url);
+      const next = new URL(location, url);
+      if (next.origin !== url.origin) {
+        baseHeaders = Object.fromEntries(
+          Object.entries(baseHeaders).filter(([name]) => !CROSS_ORIGIN_STRIP.has(name.toLowerCase())),
+        );
+      }
+      url = next;
       if (res.statusCode === 303 || ((res.statusCode === 301 || res.statusCode === 302) && method === "POST")) {
         method = "GET";
         body = null;
       }
       continue;
     }
-    const decoded = method === "HEAD" ? raw : decompress(raw, res.headers["content-encoding"]);
+    let decoded = raw;
+    if (method !== "HEAD") {
+      try {
+        decoded = decompress(raw, res.headers["content-encoding"]);
+      } catch {
+        decoded = raw; // mislabelled/truncated encoding: hand back the bytes as received
+      }
+    }
     const pairs = [];
     for (let i = 0; i < res.rawHeaders.length; i += 2) pairs.push([res.rawHeaders[i], res.rawHeaders[i + 1]]);
     process.stdout.write(JSON.stringify({

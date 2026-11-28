@@ -260,10 +260,11 @@
           </div>
 
           <div class="field" id="wrap-http-client">
-            <label for="job-http-client">HTTP Client <span class="hint">(when not rendering JS)</span></label>
+            <label for="job-http-client">HTTP Client <span class="hint">(blocked requests retry with Node.js)</span></label>
             <select id="job-http-client">
-              <option value="httpx">Python httpx (default)</option>
-              <option value="node">Node.js (same stack as Postman; for Cloudflare 403s)</option>
+              <option value="auto">Auto (Node.js when available)</option>
+              <option value="node">Node.js (same stack as Postman)</option>
+              <option value="httpx">Python httpx</option>
             </select>
           </div>
 

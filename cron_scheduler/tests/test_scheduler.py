@@ -21,7 +21,9 @@ from fastapi.testclient import TestClient
 
 from app.cron_utils import CronSchedule, next_n_runs, slugify_name
 from app.main import create_app
-from app.scheduler_engine import JobExecutor, build_request_headers
+from app.scheduler_engine import JobExecutor, build_request_headers, find_node_binary
+
+HAS_NODE = find_node_binary() is not None
 
 
 class MockServerState:
@@ -40,7 +42,14 @@ class _MockHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/page":
+        if self.path == "/redirect-cross":
+            # 127.0.0.1 -> localhost is a different origin, so credentials must be dropped on the hop.
+            port = self.server.server_port
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{port}/page")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/page":
             MockServerState.last_page_headers = {k.lower(): v for k, v in self.headers.items()}
             body = MockServerState.html_body.encode("utf-8")
             self.send_response(MockServerState.html_status)
@@ -400,7 +409,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
     def test_plain_http_clients_send_api_client_headers(self) -> None:
         executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
-        for client in ("httpx", "node"):
+        for client in ("httpx", "node") if HAS_NODE else ("httpx",):
             with self.subTest(client=client):
                 MockServerState.last_page_headers = {}
                 job = {"config": {"url": f"{self.base_url}/page", "http_client": client,
@@ -412,7 +421,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 self.assertNotIn("python-httpx", ua)
 
         MockServerState.last_page_headers = {}
-        job = {"config": {"url": f"{self.base_url}/page", "http_client": "node",
+        job = {"config": {"url": f"{self.base_url}/page", "http_client": "node" if HAS_NODE else "httpx",
                           "headers": {"user-agent": "MyAgent/1.0", "X-Test": "yes"}}}
         asyncio.run(executor._run_http(job))
         self.assertEqual(MockServerState.last_page_headers.get("user-agent"), "MyAgent/1.0")
@@ -420,6 +429,89 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         merged = build_request_headers({"USER-AGENT": "X"})
         self.assertEqual([k for k in merged if k.lower() == "user-agent"], ["USER-AGENT"])
+
+    def test_fetcher_fallbacks_and_summary_labels(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        cf_page = "<html><title>Attention Required! | Cloudflare</title>Sorry, you have been blocked</html>"
+        ok_page = "<html><body><p>Coming Soon</p></body></html>"
+        base = {"url": f"{self.base_url}/page", "match_mode": "contains_all", "match_value": "Coming Soon"}
+
+        def mocks():
+            return (AsyncMock(return_value=(403, {"server": "cloudflare"}, cf_page)),
+                    AsyncMock(return_value=(200, {"content-type": "text/html"}, ok_page)))
+
+        with patch("app.scheduler_engine.find_node_binary", return_value="/fake/node"):
+            # httpx blocked -> retried once with Node.js.
+            blocked, ok = mocks()
+            with patch.object(executor, "_fetch_httpx", blocked), patch.object(executor, "_fetch_node", ok):
+                result = asyncio.run(executor._run_http({"config": {**base, "http_client": "httpx"}}))
+            self.assertEqual(result.status, "matched", result.summary)
+            self.assertTrue(result.summary.startswith("[node, after httpx was blocked] "), result.summary)
+
+            # Render JS blocked -> stays blocked (no non-rendered substitute), with a hint; Node never called.
+            blocked, ok = mocks()
+            with patch.object(executor, "_fetch_playwright", blocked), patch.object(executor, "_fetch_node", ok):
+                result = asyncio.run(executor._run_http({"config": {**base, "render_js": True}}))
+            self.assertEqual(result.status, "blocked")
+            self.assertTrue(result.summary.startswith("[JS] HTTP 403"), result.summary)
+            self.assertIn("turn off Render JavaScript", result.summary)
+            self.assertIsNone(result.content_hash)
+            ok.assert_not_awaited()
+
+            # Node blocked -> reported as blocked, no retry loop.
+            blocked, ok = mocks()
+            with patch.object(executor, "_fetch_node", blocked), patch.object(executor, "_fetch_httpx", ok):
+                result = asyncio.run(executor._run_http({"config": {**base, "http_client": "node"}}))
+            self.assertEqual(result.status, "blocked")
+            self.assertTrue(result.summary.startswith("[node] HTTP 403"), result.summary)
+            blocked.assert_awaited_once()
+            ok.assert_not_awaited()
+
+            # Auto picked Node and Node crashed -> falls back to httpx.
+            failing = AsyncMock(side_effect=RuntimeError("Node fetch failed: boom"))
+            _, ok = mocks()
+            with patch.object(executor, "_fetch_node", failing), patch.object(executor, "_fetch_httpx", ok):
+                result = asyncio.run(executor._run_http({"config": {**base}}))
+            self.assertEqual(result.status, "matched", result.summary)
+            self.assertTrue(result.summary.startswith("[httpx, after node failed] "), result.summary)
+
+            # Explicit Node that crashes -> error surfaces (no silent switch).
+            failing = AsyncMock(side_effect=RuntimeError("Node fetch failed: boom"))
+            with patch.object(executor, "_fetch_node", failing):
+                result = asyncio.run(executor._run_http({"config": {**base, "http_client": "node"}}))
+            self.assertEqual(result.status, "error")
+            self.assertIn("boom", result.summary)
+
+    def test_default_http_client_prefers_node(self) -> None:
+        with patch("app.scheduler_engine.find_node_binary", return_value="/fake/node"):
+            self.assertEqual(JobExecutor._plain_client({}), "node")
+            self.assertEqual(JobExecutor._plain_client({"http_client": "auto"}), "node")
+            self.assertEqual(JobExecutor._plain_client({"http_client": "curl"}), "node")  # retired 1.1.8 option
+            self.assertEqual(JobExecutor._plain_client({"http_client": "httpx"}), "httpx")
+        with patch("app.scheduler_engine.find_node_binary", return_value=None):
+            self.assertEqual(JobExecutor._plain_client({}), "httpx")
+
+    @unittest.skipUnless(HAS_NODE, "requires a Node.js binary")
+    def test_node_fetch_drops_credentials_on_cross_origin_redirect(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        MockServerState.last_page_headers = {}
+        cfg = {"url": f"{self.base_url}/redirect-cross", "http_client": "node",
+               "headers": {"Authorization": "Bearer SECRET", "Cookie": "a=b", "X-Keep": "1"}}
+        status, _headers, text = asyncio.run(executor._fetch_node(cfg))
+        self.assertEqual(status, 200)
+        self.assertIn("Coming Soon", text)
+        self.assertNotIn("authorization", MockServerState.last_page_headers)
+        self.assertNotIn("cookie", MockServerState.last_page_headers)
+        self.assertEqual(MockServerState.last_page_headers.get("x-keep"), "1")
+
+    def test_index_versions_assets_and_disables_cache(self) -> None:
+        from app import __version__
+
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("cache-control"), "no-cache")
+        self.assertIn(f'static/app.js?v={__version__}"', resp.text)
+        self.assertIn(f'static/styles.css?v={__version__}"', resp.text)
 
 
 if __name__ == "__main__":
