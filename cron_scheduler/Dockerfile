@@ -1,31 +1,27 @@
-FROM python:3.12-alpine
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-# Install tini, shell tools, lxml libs, tzdata, and Chromium for JS-rendered/SSR pages
-RUN apk add --no-cache \
-    tini \
-    bash \
-    curl \
-    jq \
-    tzdata \
-    libxml2 \
-    libxslt \
-    chromium \
-    nss \
-    freetype \
-    harfbuzz \
-    ca-certificates \
-    ttf-freefont
+# Install tini, shell utilities, and timezone data (Debian glibc supports Playwright's bundled Node & Chromium)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        tini \
+        bash \
+        curl \
+        jq \
+        tzdata \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/scheduler
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY app ./app
 COPY run.sh /run.sh
