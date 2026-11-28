@@ -11,8 +11,9 @@ How it decides
 - A show is bookable when its AvailStatus is not "0" (the page greys out "0" shows and disables them;
   "1"/"2" are drawn amber = filling fast, "3" green = available).
 
-Output: a JSON line {"matched", "summary", "title", "message", "target"} for the scheduler; progress and
-per-date findings go to stderr, which the run's "Request & response details" shows.
+Output: a JSON line {"matched", "summary", "title", "message", "target"} for the scheduler (title and
+message are left null so the job's Notification Title and Notification Body templates apply);
+progress and per-date findings go to stderr, which the run's "Request & response details" shows.
 """
 
 import json
@@ -163,15 +164,12 @@ def main():
             open_dates.append((r, counted))
 
     if open_dates:
-        parts = [f"{r['label']} ({len(c)} show{'s' if len(c) != 1 else ''})" for r, c in open_dates]
-        summary = f"{MOVIE} {FORMAT} open: " + ", ".join(parts)
         lines = []
         for r, shows in open_dates:
             times = ", ".join(f"{s['time']} {s['language'] or ''}".strip() for s in shows)
-            lines.append(f"{r['label']}: {times}\n{r['url']}")
-        message = "\n\n".join(lines)
-        title = f"{MOVIE} {FORMAT} tickets open!"
-        target = open_dates[0][0]["url"]
+            lines.append(f"{r['label']}: {times}" if len(open_dates) == 1 else f"{r['label']}: {times}\n{r['url']}")
+        summary = f"{MOVIE} {FORMAT} tickets opened!\n" + "\n".join(lines)
+        title, message, target = None, None, open_dates[0][0]["url"]
     else:
         notes = []
         for r in results:
@@ -183,11 +181,11 @@ def main():
                 notes.append(f"{r['label']}: {MOVIE} only in {', '.join(sorted(set(r['movie_formats'])))}")
             else:
                 notes.append(f"{r['label']}: {MOVIE} not listed")
-        summary = f"No {FORMAT} shows for {MOVIE} yet. " + "; ".join(notes)
-        message, title, target = summary, None, VENUE_URL.format(date=DATES[0])
+        summary = f"No {FORMAT} shows for {MOVIE} yet.\n" + "\n".join(notes)
+        title, message, target = None, None, VENUE_URL.format(date=DATES[0])
 
     if errors:
-        summary += f" (failed: {'; '.join(errors)})"
+        summary += "\nFailed: " + "; ".join(errors)
     print(json.dumps({"matched": bool(open_dates), "summary": summary, "title": title,
                       "message": message, "target": target}))
 

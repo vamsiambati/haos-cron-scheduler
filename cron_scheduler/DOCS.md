@@ -67,6 +67,7 @@ Every job automatically integrates with Home Assistant (when `homeassistant_api:
         matched: true
   ```
 - **Action Channels**: `ha_notify`, `ha_persistent`, `ha_service` (call any script/light/TTS service), `ha_event`, `webhook`, `ntfy`, `discord`, `slack`, and `telegram`.
+- **Conditional Notification Templates**: Notification Title and Body support `{{#if matched}}...{{else}}...{{/if}}` (or any context key such as `error`, `target`) alongside `{{job_name}}`, `{{summary}}`, `{{target}}`, `{{status}}`, and `{{timestamp}}` (e.g. `{{#if matched}}Tickets Opened{{else}}Tickets Not Opened{{/if}}: {{job_name}}`).
 
 ## Debugging Runs
 

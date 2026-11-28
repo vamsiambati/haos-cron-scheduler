@@ -709,18 +709,30 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 mod.main()
             return json.loads(out.getvalue().strip().splitlines()[-1])
 
-        self.assertTrue(run(["20261217", "20261219"])["matched"])
+        opened = run(["20261217", "20261219"])
+        self.assertTrue(opened["matched"])
+        self.assertIsNone(opened["title"])
+        self.assertIsNone(opened["message"])
+        self.assertIn("\n17 Dec: 09:00 PM English", opened["summary"])
+
         verdict = run(["20261218", "20261219", "20261220", "20261221"])
         self.assertFalse(verdict["matched"])
-        self.assertIn("18 Dec: DOLBY CINEMA sold out", verdict["summary"])
-        self.assertIn("20 Dec: date not open", verdict["summary"])
-        self.assertIn("21 Dec: Doomsday not listed", verdict["summary"])
+        self.assertIsNone(verdict["title"])
+        self.assertIsNone(verdict["message"])
+        self.assertEqual(
+            verdict["summary"],
+            "No DOLBY CINEMA shows for Doomsday yet.\n"
+            "18 Dec: DOLBY CINEMA sold out\n"
+            "19 Dec: Doomsday only in MS-Infinity Vsn 3D (English)\n"
+            "20 Dec: date not open\n"
+            "21 Dec: Doomsday not listed",
+        )
 
         # Out of time: remaining dates are skipped but a verdict is still printed.
         mod.TIME_BUDGET_S = 0
         late = run(["20261218", "20261217"])
         self.assertFalse(late["matched"])  # 17 Dec (open) was never fetched
-        self.assertIn("20261217: skipped (time budget)", late["summary"])
+        self.assertIn("\nFailed: 20261217: skipped (time budget)", late["summary"])
         self.assertIn("18 Dec: DOLBY CINEMA sold out", late["summary"])
 
     def test_default_http_client_prefers_node(self) -> None:
@@ -753,6 +765,55 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertEqual(resp.headers.get("cache-control"), "no-cache")
         self.assertIn(f'static/app.js?v={__version__}"', resp.text)
         self.assertIn(f'static/styles.css?v={__version__}"', resp.text)
+
+
+class NotificationTemplateTests(unittest.TestCase):
+    def test_render_template_conditionals(self) -> None:
+        from app.notifiers import render_template
+
+        tpl = "{{#if matched}}Tickets Opened{{else}}Tickets Not Opened{{/if}}: {{job_name}}"
+        self.assertEqual(
+            render_template(tpl, {"matched": True, "job_name": "Doomsday"}),
+            "Tickets Opened: Doomsday",
+        )
+        self.assertEqual(
+            render_template(tpl, {"matched": False, "job_name": "Doomsday"}),
+            "Tickets Not Opened: Doomsday",
+        )
+        self.assertEqual(
+            render_template("{{#if error}}Err: {{error}}{{/if}}", {"error": ""}),
+            "",
+        )
+        # Literal braces inside context values must not be evaluated as template blocks.
+        self.assertEqual(
+            render_template(
+                "{{#if matched}}{{summary}}{{else}}nope{{/if}}",
+                {"matched": True, "summary": "{{else}}literal{{/if}}"},
+            ),
+            "{{else}}literal{{/if}}",
+        )
+
+    def test_bms_template_renders_title_and_body_without_override(self) -> None:
+        from app.notifiers import render_template
+        from app.templates import get_job_templates
+
+        bms_tpl = next(t for t in get_job_templates("Asia/Kolkata") if t["id"] == "bms_showtime_script")
+        payload = bms_tpl["payload"]
+        ctx_closed = {
+            "job_name": payload["name"],
+            "matched": False,
+            "summary": "No DOLBY CINEMA shows for Doomsday yet.\n17 Dec: date not open",
+            "target": "https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261217",
+        }
+        self.assertEqual(
+            render_template(payload["message_title"], ctx_closed),
+            "Tickets Not Opened: Avengers Doomsday - DOLBY CINEMA (17-20 Dec)",
+        )
+        self.assertEqual(
+            render_template(payload["message_template"], ctx_closed),
+            "No DOLBY CINEMA shows for Doomsday yet.\n17 Dec: date not open\n\n"
+            "Book here: https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261217",
+        )
 
 
 if __name__ == "__main__":

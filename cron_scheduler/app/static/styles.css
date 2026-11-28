@@ -334,6 +334,13 @@ body {
   container-type: inline-size;
 }
 
+@media (max-width: 680px) {
+  .table-wrapper {
+    max-block-size: none;
+    overflow: visible;
+  }
+}
+
 table {
   width: 100%;
   border-collapse: separate;
@@ -376,6 +383,161 @@ tbody th {
   font-size: 0.82rem;
 }
 
+/* Resizable Code Editor */
+.code-editor {
+  --code-font-size: 0.85rem;
+  --code-line-height: 1.55;
+  --code-pad-y: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.code-editor:focus-within {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 22%, transparent);
+}
+
+.code-editor:has(:is(:user-invalid, .user-invalid-fallback)) {
+  border-color: var(--err);
+}
+
+.field:has(.code-editor :is(:user-invalid, .user-invalid-fallback)) > .error-msg {
+  display: block;
+}
+
+.code-editor-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.4rem 0.65rem;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.code-editor-meta,
+.code-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.btn-xs {
+  padding: 0.22rem 0.55rem;
+  font-size: 0.75rem;
+  border-radius: 6px;
+}
+
+.btn-xs[aria-pressed="true"] {
+  background: var(--bg-surface);
+  color: var(--brand);
+  border-color: var(--brand);
+}
+
+.code-editor-body {
+  display: flex;
+  align-items: stretch;
+  height: var(--editor-height, 260px);
+  min-height: 160px;
+  max-height: 75vh;
+  overflow: hidden;
+  position: relative;
+}
+
+dialog:has(.code-editor.is-expanded) {
+  max-width: min(1120px, 96vw);
+}
+
+.code-editor.is-expanded .code-editor-body {
+  height: min(62vh, 560px);
+}
+
+.code-gutter {
+  flex: 0 0 auto;
+  min-width: 2.85rem;
+  padding: var(--code-pad-y) 0.55rem var(--code-pad-y) 0.4rem;
+  background: var(--bg-subtle);
+  color: var(--muted);
+  border-right: 1px solid var(--border);
+  text-align: right;
+  overflow: hidden;
+  user-select: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
+  font-variant-numeric: tabular-nums;
+}
+
+.code-gutter-lines {
+  will-change: transform;
+}
+
+.code-gutter-lines > span {
+  display: block;
+}
+
+#job-command.code-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+  padding: var(--code-pad-y) 0.75rem;
+  background: transparent;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
+  tab-size: 4;
+  resize: none;
+  outline: none;
+  white-space: pre;
+  overflow: auto;
+}
+
+.code-editor.is-wrapped #job-command.code-area {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+}
+
+.code-editor-resizer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border);
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.code-resizer-grip {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.code-editor-resizer:is(:hover, :focus-visible) .code-resizer-grip {
+  background: var(--brand);
+}
+
+@media (pointer: coarse) {
+  .code-editor-resizer {
+    height: 32px;
+  }
+}
+
 textarea.code-area {
   line-height: 1.45;
   tab-size: 4;
@@ -388,9 +550,7 @@ textarea.code-area {
 }
 
 @container (width < 680px) {
-  #jobs-table, #jobs-table thead, #jobs-table tbody, #jobs-table tr, #jobs-table th, #jobs-table td,
-  #channels-table, #channels-table thead, #channels-table tbody, #channels-table tr, #channels-table th, #channels-table td,
-  #runs-table, #runs-table thead, #runs-table tbody, #runs-table tr, #runs-table th, #runs-table td {
+  table, tbody, tr, th, td {
     display: block;
   }
 
@@ -406,12 +566,43 @@ textarea.code-area {
     background: var(--bg-surface);
   }
 
+  tbody tr:last-child {
+    margin-block-end: 0;
+  }
+
+  tbody tr:has(td[colspan]) {
+    border: 0;
+    padding: 0;
+  }
+
   tbody th {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 2;
+    position: static;
     background: var(--bg-subtle);
     border-radius: 6px;
+    border-bottom: 0;
+    padding: 0.6rem 0.7rem;
+    margin-block-end: 0.25rem;
+    overflow-wrap: anywhere;
+  }
+
+  tbody td {
+    padding: 0.5rem 0.65rem;
+    overflow-wrap: anywhere;
+  }
+
+  tbody td:last-child {
+    border-bottom: 0;
+  }
+
+  tbody td[colspan] {
+    border-bottom: 0;
+    text-align: center;
+    padding: 1.5rem 0.5rem;
+  }
+
+  td .action-row {
+    margin-top: 0.4rem;
+    gap: 0.45rem;
   }
 
   #jobs-table { --l2: "Type & Target"; --l3: "Schedule"; --l4: "Last Status"; --l5: "Enabled"; --l6: "Actions"; }
@@ -422,13 +613,20 @@ textarea.code-area {
     font-weight: 600;
     color: var(--muted);
     display: inline-block;
-    margin-right: 0.4rem;
+    margin-inline-end: 0.4rem;
   }
   td:nth-child(2)::before { content: var(--l2) ": "; }
   td:nth-child(3)::before { content: var(--l3) ": "; }
   td:nth-child(4)::before { content: var(--l4) ": "; }
   td:nth-child(5)::before { content: var(--l5) ": "; }
   td:nth-child(6)::before { content: var(--l6) ": "; }
+}
+
+@media (pointer: coarse) {
+  .btn, .tab-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
 }
 
 .empty-state {

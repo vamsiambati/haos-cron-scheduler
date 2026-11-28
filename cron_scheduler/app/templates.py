@@ -70,8 +70,8 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
                 "ha_event_name": "cron_scheduler_triggered",
-                "message_title": "Tickets Open: {{job_name}}",
-                "message_template": "{{summary}}\nBook here: {{target}}",
+                "message_title": "{{#if matched}}Tickets Opened{{else}}Tickets Not Opened{{/if}}: {{job_name}}",
+                "message_template": "{{summary}}\n\nBook here: {{target}}",
             },
         },
         {

@@ -13,15 +13,32 @@ import httpx
 logger = logging.getLogger("scheduler.notifiers")
 
 TEMPLATE_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+IF_BLOCK_PATTERN = re.compile(
+    r"\{\{#if\s+([a-zA-Z0-9_]+)\s*\}\}((?:(?!\{\{#if\b).)*?)\{\{/if\}\}",
+    re.DOTALL,
+)
 
 
 def render_template(template: str, context: Dict[str, Any]) -> str:
-    """Safely render {{key}} placeholders using context values."""
+    """Safely render {{#if key}}...{{else}}...{{/if}} conditionals and {{key}} placeholders."""
     if not template:
         return ""
+    rendered = template
+    while True:
+        updated = IF_BLOCK_PATTERN.sub(
+            lambda m: (
+                m.group(2).split("{{else}}", 1)[0]
+                if context.get(m.group(1))
+                else (m.group(2).split("{{else}}", 1)[1] if "{{else}}" in m.group(2) else "")
+            ),
+            rendered,
+        )
+        if updated == rendered:
+            break
+        rendered = updated
     return TEMPLATE_PATTERN.sub(
         lambda m: str(context.get(m.group(1), "")),
-        template,
+        rendered,
     )
 
 

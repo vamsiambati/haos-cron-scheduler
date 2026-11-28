@@ -105,6 +105,297 @@ const ErrorSync = (() => {
   return { init, resetForm, sync };
 })();
 
+const CodeEditor = (() => {
+  const LANG_LABELS = { python: "Python 3", bash: "Bash", shell: "Shell (sh)" };
+  let editor, body, ta, gutterLines, langPill, statsEl, wrapBtn, tabBtn, expandBtn, resizer, runtimeEl;
+  let tabIndents = true;
+  let isWrapped = false;
+  let lastLineCount = 0;
+  let mirror = null;
+
+  const insertText = (text) => {
+    const { scrollTop, scrollLeft } = ta;
+    ta.focus();
+    let inserted = false;
+    try { inserted = document.execCommand("insertText", false, text); } catch { inserted = false; }
+    if (!inserted) {
+      ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, "end");
+    }
+    ta.scrollTop = scrollTop;
+    ta.scrollLeft = scrollLeft;
+  };
+
+  const syncScroll = () => {
+    if (!gutterLines || !ta) return;
+    gutterLines.style.transform = `translateY(${-ta.scrollTop}px)`;
+  };
+
+  const ensureMirror = () => {
+    if (mirror) return mirror;
+    mirror = document.createElement("div");
+    mirror.setAttribute("aria-hidden", "true");
+    Object.assign(mirror.style, {
+      position: "fixed",
+      top: "-9999px",
+      left: "-9999px",
+      visibility: "hidden",
+      pointerEvents: "none",
+      whiteSpace: "pre-wrap",
+      overflowWrap: "anywhere",
+      boxSizing: "border-box",
+      padding: "0",
+      border: "0",
+    });
+    document.body.appendChild(mirror);
+    return mirror;
+  };
+
+  const updateStats = (lines) => {
+    if (!statsEl || !ta) return;
+    const pos = ta.selectionStart ?? 0;
+    const before = ta.value.slice(0, pos).split("\n");
+    const ln = before.length;
+    const col = before[before.length - 1].length + 1;
+    statsEl.textContent = `Ln ${ln}, Col ${col} \u2022 ${lines.length} ${lines.length === 1 ? "line" : "lines"}`;
+  };
+
+  const updateGutter = () => {
+    if (!ta || !gutterLines) return;
+    const lines = ta.value.split("\n");
+    updateStats(lines);
+
+    if (lines.length !== lastLineCount) {
+      const frag = document.createDocumentFragment();
+      for (let i = 1; i <= lines.length; i += 1) {
+        const span = document.createElement("span");
+        span.textContent = String(i);
+        frag.appendChild(span);
+      }
+      gutterLines.replaceChildren(frag);
+      lastLineCount = lines.length;
+    }
+
+    const spans = gutterLines.children;
+    if (!isWrapped || ta.offsetParent === null) {
+      for (const s of spans) {
+        if (s.style.minHeight) s.style.minHeight = "";
+      }
+      syncScroll();
+      return;
+    }
+
+    const cs = getComputedStyle(ta);
+    const innerWidth = ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    if (innerWidth <= 0) return;
+
+    const m = ensureMirror();
+    m.style.width = `${innerWidth}px`;
+    m.style.fontFamily = cs.fontFamily;
+    m.style.fontSize = cs.fontSize;
+    m.style.lineHeight = cs.lineHeight;
+    m.style.tabSize = cs.tabSize;
+
+    const mFrag = document.createDocumentFragment();
+    for (const line of lines) {
+      const row = document.createElement("div");
+      row.textContent = line || " ";
+      mFrag.appendChild(row);
+    }
+    m.replaceChildren(mFrag);
+
+    const rows = m.children;
+    for (let i = 0; i < spans.length; i += 1) {
+      spans[i].style.minHeight = `${rows[i].offsetHeight}px`;
+    }
+    syncScroll();
+  };
+
+  const updateLangBadge = () => {
+    if (!langPill || !runtimeEl) return;
+    langPill.textContent = LANG_LABELS[runtimeEl.value] || runtimeEl.value || "Code";
+  };
+
+  const toggleTabMode = () => {
+    tabIndents = !tabIndents;
+    tabBtn.setAttribute("aria-pressed", String(tabIndents));
+    tabBtn.textContent = tabIndents ? "Tab: Indent" : "Tab: Focus";
+  };
+
+  const toggleWrap = () => {
+    isWrapped = !isWrapped;
+    editor.classList.toggle("is-wrapped", isWrapped);
+    ta.wrap = isWrapped ? "soft" : "off";
+    wrapBtn.setAttribute("aria-pressed", String(isWrapped));
+    updateGutter();
+  };
+
+  const setExpanded = (expanded) => {
+    editor.classList.toggle("is-expanded", expanded);
+    body.style.height = "";
+    expandBtn.setAttribute("aria-pressed", String(expanded));
+    expandBtn.textContent = expanded ? "Collapse" : "Expand";
+    updateGutter();
+  };
+
+  const setEditorHeight = (px) => {
+    const maxH = Math.max(480, Math.round(window.innerHeight * 0.78));
+    const clamped = Math.round(Math.min(maxH, Math.max(160, px)));
+    body.style.setProperty("--editor-height", `${clamped}px`);
+    if (editor.classList.contains("is-expanded")) {
+      body.style.height = `${clamped}px`;
+    }
+    resizer.setAttribute("aria-valuemax", String(maxH));
+    resizer.setAttribute("aria-valuenow", String(clamped));
+    updateGutter();
+  };
+
+  const handleTabKey = (shiftKey) => {
+    const val = ta.value;
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+
+    if (!shiftKey && start === end) {
+      insertText("    ");
+      updateGutter();
+      return;
+    }
+
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    const effectiveEnd = (end > lineStart && val[end - 1] === "\n") ? end - 1 : end;
+    const rawLineEnd = val.indexOf("\n", effectiveEnd);
+    const lineEnd = rawLineEnd === -1 ? val.length : rawLineEnd;
+    const block = val.slice(lineStart, lineEnd).split("\n");
+
+    let firstDelta = 0;
+    let totalDelta = 0;
+    const nextBlock = block.map((line, idx) => {
+      if (!shiftKey) {
+        if (idx === 0) firstDelta = 4;
+        totalDelta += 4;
+        return `    ${line}`;
+      }
+      const m = line.match(/^(?: {1,4}|\t)/);
+      const removed = m ? m[0].length : 0;
+      if (idx === 0) firstDelta = -removed;
+      totalDelta -= removed;
+      return line.slice(removed);
+    });
+
+    const { scrollTop, scrollLeft } = ta;
+    ta.setRangeText(nextBlock.join("\n"), lineStart, lineEnd, "preserve");
+    const nextStart = Math.max(lineStart, start + firstDelta);
+    const nextEnd = Math.max(nextStart, end + totalDelta);
+    ta.setSelectionRange(nextStart, nextEnd);
+    ta.scrollTop = scrollTop;
+    ta.scrollLeft = scrollLeft;
+    updateGutter();
+  };
+
+  const handleEnterKey = (e) => {
+    const start = ta.selectionStart;
+    if (start !== ta.selectionEnd) return;
+    const lineStart = ta.value.lastIndexOf("\n", start - 1) + 1;
+    const lineBefore = ta.value.slice(lineStart, start);
+    let indent = (lineBefore.match(/^[ \t]*/) || [""])[0];
+    if (runtimeEl?.value === "python" && lineBefore.trimEnd().endsWith(":")) {
+      indent += "    ";
+    }
+    if (!indent) return;
+    e.preventDefault();
+    insertText(`\n${indent}`);
+    updateGutter();
+  };
+
+  const init = () => {
+    editor = document.getElementById("job-command-editor");
+    body = document.getElementById("code-editor-body");
+    ta = document.getElementById("job-command");
+    gutterLines = document.getElementById("code-gutter-lines");
+    langPill = document.getElementById("code-editor-lang");
+    statsEl = document.getElementById("code-editor-stats");
+    wrapBtn = document.getElementById("btn-code-wrap");
+    tabBtn = document.getElementById("btn-code-tab");
+    expandBtn = document.getElementById("btn-code-expand");
+    resizer = document.getElementById("code-editor-resizer");
+    runtimeEl = document.getElementById("job-runtime");
+    if (!editor || !ta) return;
+
+    ta.addEventListener("input", updateGutter);
+    ta.addEventListener("scroll", syncScroll);
+    ta.addEventListener("click", () => updateStats(ta.value.split("\n")));
+    ta.addEventListener("keyup", () => updateStats(ta.value.split("\n")));
+    ta.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        toggleTabMode();
+        return;
+      }
+      if (e.key === "Tab" && tabIndents && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleTabKey(e.shiftKey);
+        return;
+      }
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        handleEnterKey(e);
+      }
+    });
+
+    runtimeEl?.addEventListener("change", updateLangBadge);
+    wrapBtn.addEventListener("click", toggleWrap);
+    tabBtn.addEventListener("click", toggleTabMode);
+    expandBtn.addEventListener("click", () => {
+      setExpanded(!editor.classList.contains("is-expanded"));
+      ta.focus();
+    });
+
+    resizer.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      resizer.setPointerCapture(e.pointerId);
+      const startY = e.clientY;
+      const startH = body.getBoundingClientRect().height;
+      const onMove = (ev) => setEditorHeight(startH + (ev.clientY - startY));
+      const onUp = () => {
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onUp);
+        resizer.removeEventListener("pointercancel", onUp);
+      };
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onUp);
+      resizer.addEventListener("pointercancel", onUp);
+    });
+
+    resizer.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      const step = e.shiftKey ? 64 : 24;
+      const cur = body.getBoundingClientRect().height;
+      setEditorHeight(cur + (e.key === "ArrowDown" ? step : -step));
+    });
+
+    if ("ResizeObserver" in window) {
+      new ResizeObserver(() => {
+        if (isWrapped) updateGutter();
+        else syncScroll();
+      }).observe(ta);
+    }
+
+    updateLangBadge();
+    updateGutter();
+  };
+
+  const refresh = ({ resetExpand = false } = {}) => {
+    if (!editor) return;
+    if (resetExpand && editor.classList.contains("is-expanded")) {
+      setExpanded(false);
+    }
+    updateLangBadge();
+    updateGutter();
+  };
+
+  return { init, refresh };
+})();
+
 function showToast(message, variant = "ok", timeoutMs = 4500) {
   if (document.querySelector("dialog[open]")) {
     const announcer = document.getElementById("aria-announcer");
@@ -454,6 +745,8 @@ function updateJobTypeFields(jobType, selectedMode = null) {
     const opts = WEB_MODES[jobType];
     modeSelect.innerHTML = opts.map(([val, label]) => `<option value="${val}">${label}</option>`).join("");
     if (selectedMode) modeSelect.value = selectedMode;
+  } else if (jobType === "command") {
+    CodeEditor.refresh();
   }
 }
 
@@ -527,6 +820,7 @@ function openJobDialog(job = null) {
   populateJobChannelsCheckboxes(job?.channel_ids || []);
   dialog.showModal();
   syncUrlField();
+  CodeEditor.refresh({ resetExpand: true });
 }
 
 function renderChannelDynamicFields(type, cfg = {}) {
@@ -1011,4 +1305,5 @@ document.getElementById("templates-list").addEventListener("click", (e) => {
 });
 
 ErrorSync.init();
+CodeEditor.init();
 refreshAll().catch((err) => showToast(`Failed to load scheduler: ${err.message}`, "err"));

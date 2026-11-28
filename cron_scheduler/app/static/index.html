@@ -302,7 +302,33 @@
           </div>
           <div class="field span-2">
             <label for="job-command">Code or Command * <span class="hint">(Tip: print JSON {"matched": true, "summary": "..."} or use exit code/stdout rules)</span></label>
-            <textarea id="job-command" class="mono code-area" rows="6" placeholder="import json&#10;print(json.dumps({'matched': True, 'summary': 'Check succeeded'}))" data-error="job-cmd-err"></textarea>
+            <div class="code-editor" id="job-command-editor">
+              <div class="code-editor-toolbar">
+                <div class="code-editor-meta">
+                  <span class="pill pill-muted" id="code-editor-lang">Python 3</span>
+                  <span class="hint mono" id="code-editor-stats" aria-live="off">Ln 1, Col 1 &bull; 1 line</span>
+                </div>
+                <div class="code-editor-actions">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-code-wrap" aria-pressed="false" title="Toggle line wrapping">Wrap</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-code-tab" aria-pressed="true" title="Toggle whether Tab key indents (Ctrl+M)">Tab: Indent</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-code-expand" aria-pressed="false" title="Expand editor">Expand</button>
+                </div>
+              </div>
+              <div class="code-editor-body" id="code-editor-body">
+                <div class="code-gutter" aria-hidden="true">
+                  <div class="code-gutter-lines" id="code-gutter-lines"><span>1</span></div>
+                </div>
+                <textarea id="job-command" class="mono code-area" rows="10" wrap="off"
+                  spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"
+                  placeholder="import json&#10;print(json.dumps({'matched': True, 'summary': 'Check succeeded'}))"
+                  data-error="job-cmd-err"></textarea>
+              </div>
+              <div class="code-editor-resizer" id="code-editor-resizer" role="separator"
+                aria-orientation="horizontal" aria-label="Drag or use arrow keys to resize code editor"
+                aria-valuemin="160" aria-valuemax="760" aria-valuenow="260" tabindex="0">
+                <span class="code-resizer-grip" aria-hidden="true"></span>
+              </div>
+            </div>
             <span id="job-cmd-err" class="error-msg">Enter code or a shell command to execute.</span>
           </div>
           <div class="field">
@@ -373,7 +399,7 @@
             <div id="job-channels-list" class="checkbox-grid"></div>
           </div>
           <div class="field span-2">
-            <label for="job-msg-title">Notification Title</label>
+            <label for="job-msg-title">Notification Title <span class="hint">(supports {{job_name}}, {{#if matched}}...{{else}}...{{/if}})</span></label>
             <input type="text" id="job-msg-title" value="Cron Alert: {{job_name}}">
           </div>
           <div class="field span-2">
