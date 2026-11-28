@@ -827,7 +827,7 @@ select:not([multiple]) {
   gap: 1rem;
 }
 
-.checkbox-row label, .checkbox-grid label {
+.checkbox-row label, .checkbox-grid label, .checkbox-label {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;

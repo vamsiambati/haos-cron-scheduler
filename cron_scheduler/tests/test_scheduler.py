@@ -33,6 +33,7 @@ class MockServerState:
     received_webhooks: List[Dict[str, Any]] = []
     received_ha_calls: List[Dict[str, Any]] = []
     received_ha_states: List[Dict[str, Any]] = []
+    deleted_ha_states: List[str] = []
     received_ha_events: List[Dict[str, Any]] = []
     last_page_headers: Dict[str, str] = {}
 
@@ -85,6 +86,16 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        if self.path.startswith("/core/api/states/"):
+            MockServerState.deleted_ha_states.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8") if length else "{}"
@@ -106,6 +117,16 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"{}")
         elif self.path.startswith("/core/api/events/"):
             MockServerState.received_ha_events.append({"path": self.path, "payload": data})
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if self.path.startswith("/core/api/states/"):
+            MockServerState.deleted_ha_states.append(self.path)
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"{}")
@@ -814,6 +835,57 @@ class NotificationTemplateTests(unittest.TestCase):
             "No DOLBY CINEMA shows for Doomsday yet.\n17 Dec: date not open\n\n"
             "Book here: https://in.bookmyshow.com/cinemas/hyderabad/allu-cinemas-kokapet/buytickets/ALUC/20261217",
         )
+
+
+class HAEntityCleanupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = HTTPServer(("127.0.0.1", 0), _MockHandler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "cleanup_test.db")
+        os.environ["HA_SUPERVISOR_URL"] = self.base_url
+        os.environ["SUPERVISOR_TOKEN"] = "test-supervisor-token"
+        MockServerState.deleted_ha_states.clear()
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+        self.client = TestClient(create_app(db_path=self.db_path, start_scheduler=False))
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.tmpdir.cleanup()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_delete_job_and_disable_sync_remove_ha_entities(self) -> None:
+        payload = {
+            "name": "Cleanup Watch",
+            "job_type": "reminder",
+            "cron_expr": "0 9 * * *",
+            "config": {"reminder_message": "hi"},
+            "publish_ha_entity": True,
+        }
+        created = self.client.post("/api/jobs", json=payload).json()
+        job_id = created["id"]
+        expected_paths = [
+            f"/core/api/states/{created['ha_binary_sensor']}",
+            f"/core/api/states/{created['ha_sensor']}",
+        ]
+
+        # Turning off Sync HA entities on update removes existing entities.
+        MockServerState.deleted_ha_states.clear()
+        upd = self.client.put(f"/api/jobs/{job_id}", json={**payload, "publish_ha_entity": False})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(MockServerState.deleted_ha_states, expected_paths)
+
+        # Deleting the job removes its entities as well.
+        MockServerState.deleted_ha_states.clear()
+        deleted = self.client.delete(f"/api/jobs/{job_id}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(MockServerState.deleted_ha_states, expected_paths)
 
 
 if __name__ == "__main__":

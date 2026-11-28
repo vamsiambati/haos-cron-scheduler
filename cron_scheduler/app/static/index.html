@@ -362,12 +362,16 @@
       <fieldset class="sub-fieldset">
         <legend>Home Assistant Triggers &amp; Entities</legend>
         <div class="form-grid">
-          <div class="field span-2 checkbox-row">
-            <label><input type="checkbox" id="job-publish-ha" checked> Sync HA entities (<code>binary_sensor.cron_scheduler_*</code> &amp; <code>sensor.cron_scheduler_*</code>)</label>
-            <label><input type="checkbox" id="job-fire-ha" checked> Fire HA Automation Event on match</label>
+          <div class="field span-2">
+            <label class="checkbox-label"><input type="checkbox" id="job-publish-ha" checked> Sync HA entities (<code>binary_sensor.cron_scheduler_*</code> &amp; <code>sensor.cron_scheduler_*</code>)</label>
+            <span class="hint">Updates Home Assistant sensor states on every run (<code>on</code>/<code>off</code>, status, and summary) for dashboards or state triggers. Removed automatically when disabled or deleted.</span>
           </div>
           <div class="field span-2">
-            <label for="job-ha-event">HA Event Type</label>
+            <label class="checkbox-label"><input type="checkbox" id="job-fire-ha" checked> Fire HA Automation Event on match</label>
+            <span class="hint">Sends an event on the Home Assistant event bus only when the check matches (or errors when error alerts are enabled) to trigger HA Automations.</span>
+          </div>
+          <div class="field span-2">
+            <label for="job-ha-event">HA Event Type <span class="hint">(event name to listen for in HA Automations; default: <code>cron_scheduler_triggered</code>)</span></label>
             <input type="text" id="job-ha-event" value="cron_scheduler_triggered" placeholder="cron_scheduler_triggered">
           </div>
         </div>

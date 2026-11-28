@@ -150,6 +150,33 @@ async def publish_ha_job_state(
         return False
 
 
+async def remove_ha_job_state(job: Dict[str, Any], timeout: float = 10.0) -> bool:
+    """Remove Home Assistant binary_sensor & sensor entities for a deleted/disabled-sync job."""
+    if not ha_entities_enabled():
+        return False
+    base_url, token = get_supervisor_settings()
+    if not token:
+        return False
+
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    entity_ids = [eid for eid in (job.get("ha_binary_sensor"), job.get("ha_sensor")) if eid]
+    if not entity_ids:
+        return False
+
+    ok = True
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            for entity_id in entity_ids:
+                resp = await client.delete(f"{base_url}/core/api/states/{entity_id}", headers=headers)
+                if resp.status_code not in (200, 204, 404):
+                    logger.warning("Failed removing HA entity %s: HTTP %s", entity_id, resp.status_code)
+                    ok = False
+        return ok
+    except Exception as exc:
+        logger.warning("Failed removing HA entity states for %s: %s", job.get("name"), exc)
+        return False
+
+
 async def fire_ha_job_event(
     job: Dict[str, Any],
     event_name: str,

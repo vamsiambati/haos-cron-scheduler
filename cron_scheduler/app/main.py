@@ -23,7 +23,7 @@ from app.models import (
     JobPayload,
     JobRunOut,
 )
-from app.notifiers import NotificationDispatcher, discover_ha_notify_services
+from app.notifiers import NotificationDispatcher, discover_ha_notify_services, remove_ha_job_state
 from app.scheduler_engine import JobExecutor, SchedulerEngine, playwright_available
 from app.templates import get_job_templates
 
@@ -130,9 +130,12 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
 
     @app.put("/api/jobs/{job_id}", response_model=JobOut)
     async def update_job(job_id: str, payload: JobPayload):
+        existing = db.get_job(job_id)
         updated = db.update_job(job_id, payload)
         if not updated:
             raise HTTPException(status_code=404, detail="Job not found")
+        if existing and existing.get("publish_ha_entity", True) and not updated.get("publish_ha_entity", True):
+            await remove_ha_job_state(existing)
         return _with_running_state(updated)
 
     @app.post("/api/jobs/{job_id}/toggle", response_model=JobOut)
@@ -144,8 +147,10 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
 
     @app.delete("/api/jobs/{job_id}")
     async def delete_job(job_id: str):
-        if not db.delete_job(job_id):
+        existing = db.get_job(job_id)
+        if not existing or not db.delete_job(job_id):
             raise HTTPException(status_code=404, detail="Job not found")
+        await remove_ha_job_state(existing)
         return {"deleted": True}
 
     @app.post("/api/jobs/{job_id}/run", response_model=JobRunOut)
