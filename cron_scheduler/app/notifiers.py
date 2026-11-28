@@ -92,7 +92,16 @@ def _render_webhook_body(raw_body: Any, full_ctx: Dict[str, Any], default_payloa
         except json.JSONDecodeError:
             pass
 
-    return "text", render_template(raw_str, full_ctx)
+    plain_rendered = render_template(raw_str, full_ctx)
+    if plain_rendered.lstrip().startswith(("{", "[")):
+        try:
+            parsed_plain = json.loads(plain_rendered)
+            if isinstance(parsed_plain, (dict, list)):
+                return "json", parsed_plain
+        except json.JSONDecodeError:
+            pass
+
+    return "text", plain_rendered
 
 
 def get_supervisor_settings() -> Tuple[str, str]:

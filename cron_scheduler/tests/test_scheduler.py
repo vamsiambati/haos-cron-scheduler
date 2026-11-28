@@ -1019,6 +1019,92 @@ class WebhookCustomizationTests(unittest.TestCase):
         self.assertEqual(get_req["raw"], "")
         self.assertNotIn("content-type", get_req["headers"])
 
+        # Pure placeholder body ({{message}}) whose value is JSON sends as application/json
+        ok, detail = asyncio.run(dispatcher.send_to_channel(
+            {
+                "channel_type": "webhook",
+                "config": {
+                    "url": self.url,
+                    "method": "POST",
+                    "headers": {"x-webhook-secret": "sec"},
+                    "body": "{{message}}",
+                },
+            },
+            title="Bullion",
+            message='{"city": "India", "gold": {"24k": 14300}}',
+            context=ctx,
+        ))
+        self.assertTrue(ok, detail)
+        json_msg_req = self.captured[-1]
+        self.assertEqual(json_msg_req["headers"]["x-webhook-secret"], "sec")
+        self.assertIn("application/json", json_msg_req["headers"]["content-type"])
+        self.assertEqual(json.loads(json_msg_req["raw"]), {"city": "India", "gold": {"24k": 14300}})
+
+    def test_bullions_rate_watch_parses_both_payload_formats(self) -> None:
+        import contextlib
+        import importlib.util
+        import io
+
+        path = Path(__file__).resolve().parents[1] / "app" / "scripts" / "bullions_rate_watch.py"
+        spec = importlib.util.spec_from_file_location("bullions_watch", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        sample_html = """
+        <html><body>
+          <div class="cert" aria-label="Silver 999 rate card: 95,000 rupees per kilogram, up 500 rupees today, India"></div>
+          <p>Updated - 29 Nov 2026, 00:45 IST</p>
+          <table>
+            <tr><th>Karat and hallmark</th><th>1 g</th><th>10 g</th></tr>
+            <tr><td>Gold 24 Karat Hallmark 999</td><td>14,300</td><td>1,43,000</td></tr>
+            <tr><td>Gold 22 Karat Hallmark 916</td><td>13,110</td><td>1,31,100</td></tr>
+            <tr><td>Gold 18 Karat Hallmark 750</td><td>10,725</td><td>1,07,250</td></tr>
+          </table>
+        </body></html>
+        """
+        fetched_urls: List[str] = []
+
+        def fake_fetch(url: str):
+            fetched_urls.append(url)
+            return 200, sample_html
+
+        mod.fetch = fake_fetch
+
+        def run(city: str, fmt: str) -> Dict[str, Any]:
+            mod.CITY = city
+            mod.PAYLOAD_FORMAT = fmt
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                mod.main()
+            return json.loads(out.getvalue().strip().splitlines()[-1])
+
+        india_res = run("India", "per_gram")
+        self.assertEqual(fetched_urls[-1], "https://bullions.co.in/")
+        self.assertTrue(india_res["matched"])
+        self.assertEqual(
+            json.loads(india_res["message"]),
+            {
+                "date": "2026-11-29",
+                "city": "India",
+                "source": "bullions.co.in",
+                "currency": "INR",
+                "gold": {"24k": 14300, "22k": 13110, "18k": 10725, "unit": "per_gram"},
+                "silver": {"999": 95, "unit": "per_gram"},
+            },
+        )
+
+        hyd_res = run("Hyderabad", "per_10g")
+        self.assertEqual(fetched_urls[-1], "https://bullions.co.in/location/hyderabad/")
+        self.assertEqual(
+            json.loads(hyd_res["message"]),
+            {
+                "city": "Hyderabad",
+                "source": "bullions.co.in",
+                "gold": {"unit": "per_10g", "24k": "₹1,43,000", "22k": "₹1,31,100"},
+                "silver": {"unit": "per_kg", "999": "₹95,000"},
+            },
+        )
+
     def test_job_webhook_override_merges_headers_and_overrides_body(self) -> None:
         from app.db import SchedulerDB
         from app.models import ChannelPayload, JobPayload
