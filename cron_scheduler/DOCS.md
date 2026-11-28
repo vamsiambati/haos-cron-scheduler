@@ -25,10 +25,27 @@ Schedule cron jobs every 5 minutes (or any cron schedule), render JS/SSR webpage
    - Fetches JSON and extracts a dot/index path such as `data.shows.0.status` or `items.length`.
    - Evaluates `truthy`, `equals`, `not_equals`, `contains`, `regex`, `gt`, `lt`, `len_gt`, or `content_changed`.
 
+   **Several URLs in one job (HTTP and API):** enter one URL per line in **Target URL(s)**. Each URL is checked in turn
+   with the same condition, and the job triggers when **ANY** (default) or **ALL** of them match. The summary shows a
+   verdict per URL (for example `2/4 URLs matched (trigger on ANY): ✓ 20261217, ✗ 20261218, …`) and each URL's full
+   result is in the run details. In notification templates `{{target}}` is the first matching URL (a single link, so
+   it works as the tap/click action) and `{{targets}}` lists every matching URL, one per line. If a URL fails and the
+   job did not match, the run is reported as `error`/`blocked`, so *notify on error* and the HA entity show it. With
+   *Content Changed*, each page is fingerprinted separately: the summary marks the page(s) that changed (`Δ`), editing
+   the URL list starts a fresh baseline instead of alerting, and a run where any URL failed keeps the previous baseline.
+
 3. **Generic Code / Script Runner (`command`)**
    - Paste **any Python 3 or Bash script** directly in the UI, or run a shell command/file in `/config` or `/share`.
    - **Smart JSON Contract**: If your script prints a JSON line containing `"matched": true|false` (plus optional `"summary"`, `"title"`, `"message"`), the scheduler uses those fields directly!
    - Otherwise evaluates exit code (`exit_zero`, `exit_nonzero`), `stdout_contains`, `stdout_regex`, or `output_changed`.
+   - Scripts get `SCHEDULER_NODE_BINARY` and `SCHEDULER_NODE_FETCH` in their environment, so they can fetch
+     Cloudflare-protected pages through the same Node.js client as HTTP jobs (see the BookMyShow template's `fetch()`).
+   - **Movie Showtime Watch (BookMyShow, Python)** template: alerts when a movie opens for booking in a given format on
+     given dates (default: *Avengers: Doomsday* in DOLBY CINEMA at ALLU Cinemas Kokapet, 17–20 Dec). It reads the show
+     list BookMyShow embeds in each date's page rather than the page text (format names like "DOLBY CINEMA" also appear
+     in the cinema's terms on every page, and unknown pages redirect to a homepage full of promotions), ignores dates
+     BookMyShow redirects away from, and only counts shows that are not greyed out. Edit `VENUE_URL`, `DATES`, `MOVIE`,
+     `FORMAT` and `REQUIRE_SEATS` at the top of the script.
 
 4. **Reminder (`reminder`)**
    - Fires on the cron schedule—ideal for recurring alerts and HA automation triggers.

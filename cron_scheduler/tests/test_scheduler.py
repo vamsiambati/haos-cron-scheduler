@@ -49,6 +49,13 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.send_header("Location", f"http://localhost:{port}/page")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif self.path == "/page2":
+            body = b"<html><body><p>Sold Out</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/page":
             MockServerState.last_page_headers = {k.lower(): v for k, v in self.headers.items()}
             body = MockServerState.html_body.encode("utf-8")
@@ -550,7 +557,171 @@ class SchedulerIntegrationTests(unittest.TestCase):
         db = SchedulerDB(legacy)
         runs = db.list_runs()
         self.assertEqual(runs[0]["id"], "r1")
-        self.assertEqual(runs[0]["details"], {})
+        self.assertFalse(runs[0]["has_details"])
+        self.assertNotIn("details", runs[0])  # dashboard list stays lightweight
+        self.assertEqual(db.get_run("r1")["details"], {})
+
+    def test_multi_url_any_all_and_change_detection(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        urls = [f"{self.base_url}/page", f"{self.base_url}/page2"]
+        base = {"url": urls[0], "urls": urls, "http_client": "httpx", "match_mode": "contains_all", "match_value": "Coming Soon"}
+
+        any_res = asyncio.run(executor._run_multi({"config": {**base, "multi_match": "any"}}, executor._run_http))
+        self.assertEqual(any_res.status, "matched", any_res.summary)
+        self.assertIn("1/2 URLs matched (trigger on ANY)", any_res.summary)
+        self.assertIn("✓ page", any_res.summary)
+        self.assertIn("✗ page2", any_res.summary)
+        self.assertEqual(any_res.target, urls[0])  # notification links only to the matching page
+        self.assertEqual([u["status"] for u in any_res.details["urls"]], ["matched", "ok"])
+        self.assertEqual(any_res.details["urls"][0]["details"]["response"]["status"], 200)
+
+        all_res = asyncio.run(executor._run_multi({"config": {**base, "multi_match": "all"}}, executor._run_http))
+        self.assertEqual(all_res.status, "ok")
+        self.assertFalse(all_res.matched)
+
+        # A failing URL: ANY still matches on the healthy one and records the error; all failing -> error.
+        broken = [urls[0], "http://127.0.0.1:9/down"]
+        res = asyncio.run(executor._run_multi({"config": {**base, "urls": broken}}, executor._run_http))
+        self.assertTrue(res.matched)
+        self.assertIn("! down (error)", res.summary)
+        self.assertTrue(res.error)
+        res = asyncio.run(executor._run_multi(
+            {"config": {**base, "urls": ["http://127.0.0.1:9/a", "http://127.0.0.1:9/b"]}}, executor._run_http))
+        self.assertEqual(res.status, "error")
+
+        # content_changed: combined baseline, unchanged on re-run, failures keep the old baseline.
+        cc = {**base, "match_mode": "content_changed", "match_value": ""}
+        first = asyncio.run(executor._run_multi({"config": cc, "last_hash": None}, executor._run_http))
+        self.assertFalse(first.matched)
+        self.assertIn("baseline captured across 2 URLs", first.summary)
+        again = asyncio.run(executor._run_multi({"config": cc, "last_hash": first.content_hash}, executor._run_http))
+        self.assertFalse(again.matched, again.summary)
+        flaky = asyncio.run(executor._run_multi(
+            {"config": {**cc, "urls": [urls[0], "http://127.0.0.1:9/down"]}, "last_hash": first.content_hash},
+            executor._run_http))
+        self.assertFalse(flaky.matched)
+        self.assertEqual(flaky.content_hash, first.content_hash)
+
+        # Single URL (or urls with one entry) keeps the old single-page behaviour and summary.
+        single = asyncio.run(executor._run_multi({"config": {**base, "urls": [urls[0]]}}, executor._run_http))
+        self.assertTrue(single.summary.startswith("[httpx] "), single.summary)
+
+    def test_multi_url_targets_failures_and_per_url_changes(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        page, page2 = f"{self.base_url}/page", f"{self.base_url}/page2"
+        base = {"url": page, "http_client": "httpx", "match_mode": "contains_any", "match_value": "Coming Soon, Sold Out"}
+
+        # Two matches: `target` stays ONE clickable URL, `targets` lists both.
+        both = asyncio.run(executor._run_multi({"config": {**base, "urls": [page, page2]}}, executor._run_http))
+        self.assertTrue(both.matched)
+        self.assertEqual(both.target, page)
+        self.assertEqual(both.targets, [page, page2])
+        self.assertNotIn("\n", both.target)
+
+        # Unmatched with a failed URL -> surfaced as an error (notify_on_error / HA state see it).
+        no_match = {**base, "match_value": "Tickets Open"}
+        res = asyncio.run(executor._run_multi(
+            {"config": {**no_match, "urls": [page, "http://127.0.0.1:9/down"]}}, executor._run_http))
+        self.assertEqual(res.status, "error")
+        res = asyncio.run(executor._run_multi(
+            {"config": {**base, "multi_match": "all", "urls": [page, "http://127.0.0.1:9/down"]}}, executor._run_http))
+        self.assertEqual(res.status, "error")  # ALL can't be satisfied while a URL fails: say so
+
+        # Change detection names the page that changed and links to it.
+        cc = {**base, "urls": [page, page2], "match_mode": "content_changed", "match_value": ""}
+        first = asyncio.run(executor._run_multi({"config": cc, "last_hash": None}, executor._run_http))
+        self.assertIn("baseline captured across 2 URLs", first.summary)
+        self.assertNotIn("baseline snapshot captured", json.dumps(first.details))
+        MockServerState.html_body = "<html><body><h1>Allu Cinemas</h1><p>Tickets Open</p></body></html>"
+        changed = asyncio.run(executor._run_multi({"config": cc, "last_hash": first.content_hash}, executor._run_http))
+        self.assertTrue(changed.matched, changed.summary)
+        self.assertIn("content changed on 1/2 URLs", changed.summary)
+        self.assertIn("Δ page,", changed.summary)
+        self.assertEqual(changed.target, page)
+
+        # Editing the URL list starts a fresh baseline instead of a false "changed" alert.
+        edited = asyncio.run(executor._run_multi(
+            {"config": {**cc, "urls": [page2, page]}, "last_hash": changed.content_hash}, executor._run_http))
+        self.assertFalse(edited.matched, edited.summary)  # same set, reordered: no change
+        grown = asyncio.run(executor._run_multi(
+            {"config": {**cc, "urls": [page, page2, f"{self.base_url}/page?x=1"]}, "last_hash": changed.content_hash},
+            executor._run_http))
+        self.assertFalse(grown.matched)
+        self.assertIn("baseline captured across 3 URLs", grown.summary)
+        back_to_one = asyncio.run(executor._run_multi(
+            {"config": {**cc, "urls": [page]}, "last_hash": grown.content_hash}, executor._run_http))
+        self.assertFalse(back_to_one.matched, back_to_one.summary)
+        self.assertIn("baseline", back_to_one.summary)
+
+    def test_bms_showtime_script_reads_structured_show_data(self) -> None:
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "app" / "scripts" / "bms_showtime_watch.py"
+        spec = importlib.util.spec_from_file_location("bms_watch", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        def page(requested: str, served: str, events: list) -> str:
+            state = {"venueShowtimesFunctionalApi": {"queries": {
+                f"getShowtimesByVenue-ALUC-{served}": {
+                    "originalArgs": {"dateCode": served},
+                    "data": {"showDetailsTransformed": {"Date": served, "Event": events},
+                             "ShowDatesArray": [{"DateCode": served, "isDisabled": False}]},
+                }}}}
+            terms = "<p>Dolby Cinema Format is subject to availability. DOLBY CINEMA terms apply.</p>"
+            return f"<html>{terms}<script>window.__INITIAL_STATE__ = {json.dumps(state)};</script></html>"
+
+        def event(title, dimension, shows):
+            return {"EventTitle": title, "ChildEvents": [{"EventName": f"{title} ({dimension})", "EventDimension": dimension,
+                    "EventLanguage": "English", "ShowTimes": [
+                        {"ShowTime": t, "Attributes": attr, "ScreenName": "SCREEN 1", "AvailStatus": a} for t, attr, a in shows]}]}
+
+        dolby_open = event("Avengers: Doomsday", "DOLBY CINEMA 3D", [("09:00 PM", "DOLBY CINEMA", "3")])
+        dolby_sold = event("Avengers: Doomsday", "DOLBY CINEMA 3D", [("09:00 PM", "DOLBY CINEMA", "0")])
+        imax_only = event("Avengers: Doomsday", "MS-Infinity Vsn 3D", [("10:00 AM", "LASER 4K ATMOS", "3")])
+        other_dolby = event("Some Other Film", "DOLBY CINEMA 2D", [("08:10 PM", "DOLBY CINEMA", "2")])
+        pages = {
+            "20261217": page("20261217", "20261217", [dolby_open]),          # bookable Dolby show
+            "20261218": page("20261218", "20261218", [dolby_sold]),          # Dolby listed but greyed out
+            "20261219": page("20261219", "20261219", [imax_only]),           # movie open, other formats only
+            "20261220": page("20261220", "20261128", [dolby_open]),          # redirected to another day
+            "20261221": page("20261221", "20261221", [other_dolby]),         # Dolby exists for a different film
+        }
+        mod.fetch = lambda url: (200, pages[url.rsplit("/", 1)[-1]])
+        mod.MOVIE, mod.FORMAT = "Doomsday", "DOLBY CINEMA"
+
+        found = {d: mod.check_date(d) for d in pages}
+        self.assertEqual([s["bookable"] for s in found["20261217"]["shows"]], [True])
+        self.assertEqual([s["bookable"] for s in found["20261218"]["shows"]], [False])
+        self.assertEqual(found["20261219"]["shows"], [])
+        self.assertEqual(found["20261219"]["movie_formats"], ["MS-Infinity Vsn 3D (English)"])
+        self.assertEqual(found["20261220"]["served_date"], "20261128")
+        self.assertEqual(found["20261220"]["shows"], [])  # never counts the redirected day's shows
+        self.assertEqual(found["20261221"]["shows"], [])  # terms text / other film's Dolby show don't count
+
+        import contextlib
+        import io
+
+        def run(dates):
+            mod.DATES = dates
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                mod.main()
+            return json.loads(out.getvalue().strip().splitlines()[-1])
+
+        self.assertTrue(run(["20261217", "20261219"])["matched"])
+        verdict = run(["20261218", "20261219", "20261220", "20261221"])
+        self.assertFalse(verdict["matched"])
+        self.assertIn("18 Dec: DOLBY CINEMA sold out", verdict["summary"])
+        self.assertIn("20 Dec: date not open", verdict["summary"])
+        self.assertIn("21 Dec: Doomsday not listed", verdict["summary"])
+
+        # Out of time: remaining dates are skipped but a verdict is still printed.
+        mod.TIME_BUDGET_S = 0
+        late = run(["20261218", "20261217"])
+        self.assertFalse(late["matched"])  # 17 Dec (open) was never fetched
+        self.assertIn("20261217: skipped (time budget)", late["summary"])
+        self.assertIn("18 Dec: DOLBY CINEMA sold out", late["summary"])
 
     def test_default_http_client_prefers_node(self) -> None:
         with patch("app.scheduler_engine.find_node_binary", return_value="/fake/node"):

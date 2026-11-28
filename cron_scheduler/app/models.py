@@ -110,6 +110,7 @@ class JobRunOut(BaseModel):
     output_excerpt: str = ""
     error: str = ""
     details: Dict[str, Any] = Field(default_factory=dict)
+    has_details: bool = False
 
 
 class CronPreviewRequest(BaseModel):

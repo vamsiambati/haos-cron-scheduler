@@ -218,7 +218,13 @@ function renderJobs() {
 
   tbody.innerHTML = state.jobs.map((job) => {
     const cfg = job.config || {};
-    const target = cfg.url || cfg.script || cfg.command || cfg.reminder_message || "—";
+    const urlCount = Array.isArray(cfg.urls) ? cfg.urls.length : 0;
+    const firstUrl = urlCount ? cfg.urls[0] : cfg.url;
+    const rawTarget = firstUrl || cfg.script || cfg.command || cfg.reminder_message || "—";
+    const moreUrls = urlCount > 1 ? ` (+${urlCount - 1} more)` : "";
+    const clip = (str) => (str.length > 90 ? `${str.slice(0, 89)}…` : str);
+    const target = clip(String(rawTarget)) + moreUrls;
+    const targetTitle = urlCount > 1 ? cfg.urls.join("\n") : (firstUrl || "");
     const typeLabel = job.job_type === "http" && cfg.render_js
       ? "HTTP + JS"
       : (job.job_type === "command" ? `CODE (${(cfg.runtime || "shell").toUpperCase()})` : job.job_type.toUpperCase());
@@ -243,7 +249,7 @@ function renderJobs() {
         </th>
         <td>
           <span class="pill pill-muted">${escapeHtml(typeLabel)}</span>
-          <span class="cell-sub mono">${escapeHtml(String(target).slice(0, 90))}</span>
+          <span class="cell-sub mono" title="${escapeHtml(targetTitle)}">${escapeHtml(target)}</span>
         </td>
         <td>
           <span class="mono">${escapeHtml(job.cron_expr)}</span>
@@ -295,9 +301,8 @@ function renderChannels() {
   }).join("");
 }
 
-function renderRunDetails(d, key = "") {
-  if (!d || !Object.keys(d).length) return "";
-  const keyAttr = (suffix) => (key ? ` data-key="${escapeHtml(key + suffix)}"` : "");
+function renderRunDetailsBody(d) {
+  if (!d || !Object.keys(d).length) return `<p class="muted">No details were recorded for this run.</p>`;
   const fmt = (v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : String(v));
   const kv = (obj) => {
     const rows = Object.entries(obj).filter(([, v]) => v !== null && v !== undefined && v !== "");
@@ -335,30 +340,70 @@ function renderRunDetails(d, key = "") {
     const { stdout, stderr, ...rest } = d.command;
     parts.push(`<h4>Command</h4>${kv(rest)}${textBlock("stdout", stdout)}${textBlock("stderr", stderr)}`);
   }
-  parts.push(`<details${keyAttr(":raw")}><summary class="muted">Raw JSON</summary><pre class="excerpt">${escapeHtml(JSON.stringify(d, null, 2))}</pre></details>`);
-  return `<details class="run-details"${keyAttr("")}><summary>Request &amp; response details</summary>${parts.join("")}</details>`;
+  if (Array.isArray(d.urls)) {
+    d.urls.forEach((u, i) => {
+      parts.push(`<details class="run-details"><summary>URL ${i + 1}: ${escapeHtml(u.url || "")} (${escapeHtml(u.status || "")})</summary>`
+        + `<p>${escapeHtml(u.summary || "")}</p>${renderRunDetailsBody(u.details || {})}</details>`);
+    });
+  }
+  if (d.truncated) parts.push(`<p class="muted">Some details were trimmed to fit the storage limit.</p>`);
+  parts.push(`<details><summary class="muted">Raw JSON</summary><pre class="excerpt">${escapeHtml(JSON.stringify(d, null, 2))}</pre></details>`);
+  return parts.join("");
 }
 
-function renderRuns() {
+function renderRunDetails(d) {
+  if (!d || !Object.keys(d).length) return "";
+  return `<details class="run-details"><summary>Request &amp; response details</summary>${renderRunDetailsBody(d)}</details>`;
+}
+
+// Runs table: details are fetched per run on first expand (the 15s dashboard poll stays lightweight).
+function renderLazyRunDetails(run) {
+  if (!run.has_details) return "";
+  const cached = state.runDetails?.[run.id];
+  return `<details class="run-details" data-run-id="${escapeHtml(run.id)}">`
+    + `<summary>Request &amp; response details</summary>`
+    + `<div class="run-details-body">${cached ? renderRunDetailsBody(cached) : `<p class="muted">Loading…</p>`}</div></details>`;
+}
+
+document.getElementById("runs-tbody").addEventListener("toggle", async (e) => {
+  const el = e.target;
+  if (!(el instanceof HTMLDetailsElement) || !el.open || !el.dataset.runId) return;
+  const runId = el.dataset.runId;
+  state.runDetails = state.runDetails || {};
+  if (state.runDetails[runId]) return;
+  const body = el.querySelector(".run-details-body");
+  try {
+    const run = await apiFetch(`runs/${encodeURIComponent(runId)}`);
+    state.runDetails[runId] = run.details || {};
+    body.innerHTML = renderRunDetailsBody(state.runDetails[runId]);
+  } catch (err) {
+    body.innerHTML = `<p class="error-msg" style="display:block">Could not load details: ${escapeHtml(err.message)}</p>`;
+  }
+}, true);
+
+function renderRuns({ background = false } = {}) {
   const tbody = document.getElementById("runs-tbody");
   if (!state.runs.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">No job executions recorded yet.</td></tr>`;
     return;
   }
-  // Auto-refresh rebuilds this table; keep any expanded run details open across re-renders.
-  const openKeys = new Set([...tbody.querySelectorAll("details[data-key][open]")].map((el) => el.dataset.key));
+  // A background poll must not rebuild the table while the user reads an expanded run (keeps scroll and
+  // selection). User actions (Refresh, Run now, saves) do rebuild, re-opening expanded runs from the cache.
+  const expanded = [...tbody.querySelectorAll("details[data-run-id][open]")].map((el) => el.dataset.runId);
+  if (background && expanded.length) return;
   tbody.innerHTML = state.runs.map((run) => `
     <tr>
       <th scope="row">${escapeHtml(run.job_name || run.job_id)}</th>
       <td>${escapeHtml(fmtDate(run.started_at))}</td>
       <td>${statusPill(run.status)}</td>
       <td>${run.notified ? '<span class="pill pill-ok">Sent</span>' : "No"}</td>
-      <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}${renderRunDetails(run.details, run.id)}</td>
+      <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}${renderLazyRunDetails(run)}</td>
       <td>${run.duration_ms} ms</td>
     </tr>
   `).join("");
-  tbody.querySelectorAll("details[data-key]").forEach((el) => {
-    if (openKeys.has(el.dataset.key)) el.open = true;
+  expanded.forEach((id) => {
+    const el = tbody.querySelector(`details[data-run-id="${CSS.escape(id)}"]`);
+    if (el) el.open = true;
   });
 }
 
@@ -398,6 +443,7 @@ function updateJobTypeFields(jobType, selectedMode = null) {
   fsRem.hidden = jobType !== "reminder";
 
   document.getElementById("job-url").required = (jobType === "http" || jobType === "api");
+  syncUrlField();
   document.getElementById("job-command").required = (jobType === "command");
   document.getElementById("job-reminder-msg").required = (jobType === "reminder");
 
@@ -455,7 +501,9 @@ function openJobDialog(job = null) {
 
   const cfg = job?.config || {};
   updateJobTypeFields(job?.job_type || "http", cfg.match_mode);
-  document.getElementById("job-url").value = cfg.url || "";
+  document.getElementById("job-url").value = (Array.isArray(cfg.urls) && cfg.urls.length ? cfg.urls : [cfg.url || ""]).join("\n");
+  document.getElementById("job-multi-match").value = cfg.multi_match === "all" ? "all" : "any";
+  syncUrlField();
   document.getElementById("job-method").value = cfg.method || "GET";
   document.getElementById("job-css").value = cfg.css_selector || "";
   document.getElementById("job-json-path").value = cfg.json_path || "";
@@ -478,6 +526,7 @@ function openJobDialog(job = null) {
 
   populateJobChannelsCheckboxes(job?.channel_ids || []);
   dialog.showModal();
+  syncUrlField();
 }
 
 function renderChannelDynamicFields(type, cfg = {}) {
@@ -562,14 +611,14 @@ function scheduleAutoRefresh() {
   const delayMs = anyRunning ? 2500 : 15000;
   state.pollTimer = setTimeout(() => {
     if (!document.hidden && !document.querySelector("dialog[open]")) {
-      refreshAll().catch(() => {});
+      refreshAll({ background: true }).catch(() => {});
     } else {
       scheduleAutoRefresh();
     }
   }, delayMs);
 }
 
-async function refreshAll() {
+async function refreshAll({ background = false } = {}) {
   const [health, jobs, channels, runs] = await Promise.all([
     apiFetch("health"),
     apiFetch("jobs"),
@@ -583,7 +632,7 @@ async function refreshAll() {
   renderStats();
   renderJobs();
   renderChannels();
-  renderRuns();
+  renderRuns({ background });
   scheduleAutoRefresh();
 }
 
@@ -661,9 +710,34 @@ document.querySelectorAll("dialog").forEach((dlg) => {
   dlg.addEventListener("close", () => { dlg.returnValue = ""; });
 });
 
+// Target URL(s): one http(s) URL per line; the ANY/ALL selector appears once there is more than one.
+function parseUrlLines() {
+  return document.getElementById("job-url").value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+
+function syncUrlField() {
+  const field = document.getElementById("job-url");
+  const lines = parseUrlLines();
+  const bad = lines.find((l) => {
+    try { return !["http:", "https:"].includes(new URL(l).protocol); } catch { return true; }
+  });
+  const webJob = ["http", "api"].includes(document.getElementById("job-type").value);
+  field.setCustomValidity(webJob && bad ? `Not a valid http(s) URL: ${bad}` : "");
+  // Grow with the content (long URLs wrap, so count rendered height, not lines); cap the height.
+  field.style.height = "";
+  if (field.offsetParent !== null) {  // only measurable once rendered (dialog open, fieldset visible)
+    field.style.height = "auto";
+    field.style.height = `${Math.min(field.scrollHeight + 2, 260)}px`;
+  }
+  document.getElementById("wrap-multi-match").hidden = lines.length < 2;
+}
+
+document.getElementById("job-url").addEventListener("input", syncUrlField);
+
 document.getElementById("job-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const form = e.currentTarget;
+  syncUrlField();
   if (!form.checkValidity()) {
     form.querySelector(":invalid")?.focus();
     return;
@@ -679,7 +753,11 @@ document.getElementById("job-form").addEventListener("submit", async (e) => {
       catch { showToast("Custom headers must be valid JSON.", "err"); return; }
     }
     config = {
-      url: document.getElementById("job-url").value.trim(),
+      url: parseUrlLines()[0] || "",
+      ...(parseUrlLines().length > 1 ? {
+        urls: [...new Set(parseUrlLines())],
+        multi_match: document.getElementById("job-multi-match").value,
+      } : {}),
       method: document.getElementById("job-method").value,
       match_mode: document.getElementById("job-web-mode").value,
       match_value: document.getElementById("job-web-value").value.trim(),

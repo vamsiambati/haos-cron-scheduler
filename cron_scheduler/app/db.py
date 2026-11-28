@@ -15,23 +15,58 @@ from app.models import ChannelPayload, JobPayload
 
 
 MAX_DETAILS_BYTES = 64_000
+# Bulky free-text fields, trimmed (in this order of preference) when a details record is too large.
+_TRIMMABLE_KEYS = ("body_excerpt", "stdout", "stderr", "extracted", "headers")
+
+
+def _encoded_size(value: Any) -> int:
+    return len(json.dumps(value, default=str, ensure_ascii=False).encode("utf-8"))
+
+
+def _trim_bulky(value: Any, limit: int) -> Any:
+    """Copy of `value` with every trimmable text field cut to `limit` chars (header maps to `limit // 100` entries)."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in _TRIMMABLE_KEYS and isinstance(v, str):
+                out[k] = v[:limit] + ("…[truncated]" if len(v) > limit else "")
+            elif k == "headers" and isinstance(v, dict):
+                out[k] = dict(list(v.items())[: max(5, limit // 100)])
+            else:
+                out[k] = _trim_bulky(v, limit)
+        return out
+    if isinstance(value, list):
+        return [_trim_bulky(v, limit) for v in value]
+    return value
+
+
+def _scalars_only(value: Any) -> Any:
+    """Keep the small identifying fields (statuses, URLs, exit codes) and drop all bulky text."""
+    if isinstance(value, dict):
+        return {
+            k: _scalars_only(v)
+            for k, v in value.items()
+            if k not in _TRIMMABLE_KEYS and (not isinstance(v, str) or len(v) <= 500)
+        }
+    if isinstance(value, list):
+        return [_scalars_only(v) for v in value[:50]]
+    return value
 
 
 def _dump_details(details: Optional[Dict[str, Any]]) -> str:
-    """Serialize run details for storage, trimming the response body excerpt if the record is too large."""
+    """Serialize run details for storage within MAX_DETAILS_BYTES, trimming bulky text before dropping anything."""
     if not details:
         return "{}"
-    raw = json.dumps(details, default=str)
-    if len(raw) > MAX_DETAILS_BYTES:
-        trimmed = json.loads(raw)
-        resp = trimmed.get("response")
-        if isinstance(resp, dict):
-            resp["body_excerpt"] = str(resp.get("body_excerpt", ""))[:1000]
-            resp["headers"] = dict(list((resp.get("headers") or {}).items())[:40])
-        raw = json.dumps(trimmed, default=str)
-        if len(raw) > MAX_DETAILS_BYTES:
-            raw = json.dumps({"truncated": True, "note": "run details exceeded storage limit"})
-    return raw
+    candidate: Any = details
+    for limit in (None, 4000, 1000, 200):
+        if limit is not None:
+            candidate = _trim_bulky(details, limit)
+        if _encoded_size(candidate) <= MAX_DETAILS_BYTES:
+            return json.dumps(candidate, default=str, ensure_ascii=False)
+    fallback = {**_scalars_only(details), "truncated": True}
+    if _encoded_size(fallback) <= MAX_DETAILS_BYTES:
+        return json.dumps(fallback, default=str, ensure_ascii=False)
+    return json.dumps({"truncated": True, "note": "run details exceeded storage limit"})
 
 
 def _load_details(raw: Optional[str]) -> Dict[str, Any]:
@@ -410,9 +445,45 @@ class SchedulerDB:
             "output_excerpt": output_excerpt[:4000],
             "error": error[:2000],
             "details": json.loads(details_json),
+            "has_details": details_json != "{}",
         }
 
-    def list_runs(self, job_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT r.*, j.name AS job_name
+                FROM job_runs r LEFT JOIN jobs j ON j.id = r.job_id
+                WHERE r.id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        return self._run_row(r, include_details=True) if r else None
+
+    @staticmethod
+    def _run_row(r: sqlite3.Row, include_details: bool) -> Dict[str, Any]:
+        row = {
+            "id": r["id"],
+            "job_id": r["job_id"],
+            "job_name": r["job_name"],
+            "started_at": r["started_at"],
+            "finished_at": r["finished_at"],
+            "duration_ms": r["duration_ms"],
+            "status": r["status"],
+            "matched": bool(r["matched"]),
+            "notified": bool(r["notified"]),
+            "summary": r["summary"],
+            "output_excerpt": r["output_excerpt"],
+            "error": r["error"],
+            "has_details": (r["details"] or "{}") != "{}",
+        }
+        if include_details:
+            row["details"] = _load_details(r["details"])
+        return row
+
+    def list_runs(
+        self, job_id: Optional[str] = None, limit: int = 50, include_details: bool = False
+    ) -> List[Dict[str, Any]]:
         limit = max(1, min(limit, 500))
         with self._lock, self._connect() as conn:
             if job_id:
@@ -438,24 +509,7 @@ class SchedulerDB:
                     """,
                     (limit,),
                 ).fetchall()
-            return [
-                {
-                    "id": r["id"],
-                    "job_id": r["job_id"],
-                    "job_name": r["job_name"],
-                    "started_at": r["started_at"],
-                    "finished_at": r["finished_at"],
-                    "duration_ms": r["duration_ms"],
-                    "status": r["status"],
-                    "matched": bool(r["matched"]),
-                    "notified": bool(r["notified"]),
-                    "summary": r["summary"],
-                    "output_excerpt": r["output_excerpt"],
-                    "error": r["error"],
-                    "details": _load_details(r["details"]),
-                }
-                for r in rows
-            ]
+            return [self._run_row(r, include_details) for r in rows]
 
     # --- Channels ---
 

@@ -209,9 +209,18 @@
         <legend>Target &amp; Condition</legend>
         <div class="form-grid">
           <div class="field span-2">
-            <label for="job-url">Target URL *</label>
-            <input type="url" id="job-url" placeholder="https://example.com/status" data-error="job-url-err">
-            <span id="job-url-err" class="error-msg">Enter a valid http(s) URL.</span>
+            <label for="job-url">Target URL(s) * <span class="hint">(one per line to check several pages in one job)</span></label>
+            <textarea id="job-url" rows="2" class="mono" spellcheck="false" autocomplete="off"
+              placeholder="https://example.com/status" data-error="job-url-err"></textarea>
+            <span id="job-url-err" class="error-msg">Enter one valid http(s) URL per line.</span>
+          </div>
+
+          <div class="field" id="wrap-multi-match" hidden>
+            <label for="job-multi-match">With several URLs, trigger when</label>
+            <select id="job-multi-match">
+              <option value="any">ANY URL matches</option>
+              <option value="all">ALL URLs match</option>
+            </select>
           </div>
 
           <div class="field">

@@ -64,6 +64,7 @@ class ExecutionResult:
     custom_title: Optional[str] = None
     custom_message: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
+    targets: List[str] = field(default_factory=list)  # every relevant URL (multi-URL jobs); `target` stays one link
 
 
 def playwright_available() -> bool:
@@ -176,6 +177,62 @@ def extract_json_path(data: Any, path: str) -> Any:
 
 def _split_keywords(raw: str) -> List[str]:
     return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+
+MULTI_HASH_PREFIX = "multi:"
+
+
+def _dump_multi_hash(page_hashes: Mapping[str, str]) -> str:
+    return MULTI_HASH_PREFIX + json.dumps(dict(page_hashes), sort_keys=True, separators=(",", ":"))
+
+
+def _load_multi_hash(raw: Optional[str]) -> Optional[Dict[str, str]]:
+    """Per-URL fingerprints stored by a previous multi-URL change check, or None (no/foreign baseline)."""
+    if not raw or not str(raw).startswith(MULTI_HASH_PREFIX):
+        return None
+    try:
+        value = json.loads(str(raw)[len(MULTI_HASH_PREFIX):])
+    except ValueError:
+        return None
+    return {str(k): str(v) for k, v in value.items()} if isinstance(value, dict) else None
+
+
+def job_urls(cfg: Mapping[str, Any]) -> List[str]:
+    """The job's target URLs: config["urls"] (multi-URL jobs) or the single config["url"], de-duplicated."""
+    urls: List[str] = []
+    raw = cfg.get("urls")
+    if isinstance(raw, list):
+        urls = [str(u).strip() for u in raw if str(u or "").strip()]
+    if not urls and str(cfg.get("url") or "").strip():
+        urls = [str(cfg["url"]).strip()]
+    return list(dict.fromkeys(urls))
+
+
+def _url_labels(urls: List[str]) -> Dict[str, str]:
+    """Short, unique display labels for URLs: the last path segment, or host+path when that is ambiguous."""
+    from urllib.parse import urlparse
+
+    def last_segment(u: str) -> str:
+        parsed = urlparse(u)
+        seg = [p for p in parsed.path.split("/") if p]
+        return (seg[-1] if seg else parsed.netloc) + (f"?{parsed.query}" if parsed.query else "")
+
+    short = {u: last_segment(u) for u in urls}
+    if len(set(short.values())) == len(urls):
+        return short
+    return {u: (urlparse(u).netloc + urlparse(u).path) or u for u in urls}
+
+
+def _condition_needs_body(match_mode: str, match_value: Any) -> bool:
+    """True when a text condition can only be decided from a response body (so HEAD can never satisfy it)."""
+    mode = (match_mode or "contains_all").lower()
+    if mode == "status_code":
+        return False
+    if mode == "content_changed":
+        return True
+    if mode == "regex":
+        return bool(str(match_value or ""))
+    return bool(_split_keywords(str(match_value or "")))
 
 
 def _evaluate_text_condition(
@@ -390,9 +447,9 @@ class JobExecutor:
     async def _run_by_type(self, job: Dict[str, Any]) -> ExecutionResult:
         jtype = job.get("job_type", "http")
         if jtype == "http":
-            return await self._run_http(job)
+            return await self._run_multi(job, self._run_http)
         if jtype == "api":
-            return await self._run_api(job)
+            return await self._run_multi(job, self._run_api)
         if jtype == "command":
             return await self._run_command(job)
         if jtype == "reminder":
@@ -618,6 +675,103 @@ class JobExecutor:
         async with self._browser_sem:
             return await asyncio.to_thread(self._fetch_playwright_sync, cfg, meta)
 
+    async def _run_multi(self, job: Dict[str, Any], single: Any) -> ExecutionResult:
+        """Run an HTTP/API job over every configured URL and combine the results.
+
+        Single-URL jobs go straight to `single`. With several URLs, each is checked in turn (sequential,
+        to be gentle on the target site) and the job matches when ANY (default) or ALL of them match,
+        per config["multi_match"]. If a URL fails and the job did not match, the run is reported as
+        error/blocked so notify_on_error and the HA entity show it.
+
+        Change detection stores per-URL fingerprints in last_hash (MULTI_HASH_PREFIX + JSON {url: hash}),
+        so the run can say which page changed, a changed URL list starts a fresh baseline instead of
+        alerting, and a run where any URL failed keeps the previous baseline.
+        """
+        cfg = job.get("config") or {}
+        urls = job_urls(cfg)
+        change_mode = str(cfg.get("match_mode") or "").lower() in ("content_changed", "changed")
+        prev_raw = job.get("last_hash")
+        if len(urls) <= 1:
+            if urls and urls[0] != (cfg.get("url") or "").strip():
+                job = {**job, "config": {**cfg, "url": urls[0]}}
+            if change_mode and str(prev_raw or "").startswith(MULTI_HASH_PREFIX):
+                job = {**job, "last_hash": None}  # was a multi-URL baseline: start fresh, don't alert
+            return await single(job)
+
+        mode = "all" if str(cfg.get("multi_match") or "any").lower() == "all" else "any"
+        results: List[Tuple[str, ExecutionResult]] = []
+        for url in urls:
+            sub_cfg = {**cfg, "url": url}
+            sub_cfg.pop("urls", None)
+            results.append((url, await single({**job, "config": sub_cfg, "last_hash": None})))
+
+        labels = _url_labels(urls)
+        failed = [(u, r) for u, r in results if r.status in ("error", "blocked")]
+        page_hashes = {u: r.content_hash or "" for u, r in results}
+        matched_urls: List[str] = []
+
+        if change_mode:
+            prev = _load_multi_hash(prev_raw)
+            for _, r in results:  # per-URL "baseline captured" lines are meaningless here
+                if r.status not in ("error", "blocked"):
+                    r.summary = re.sub(r":.*$", f": fingerprint {r.content_hash}", r.summary, count=1)
+            if failed:
+                matched, content_hash = False, prev_raw
+                verdict = f"change check skipped: {len(failed)}/{len(urls)} URLs failed"
+            elif prev is None or set(prev) != set(urls):
+                matched, content_hash = False, _dump_multi_hash(page_hashes)
+                verdict = f"baseline captured across {len(urls)} URLs"
+            else:
+                matched_urls = [u for u in urls if prev[u] != page_hashes[u]]
+                matched, content_hash = bool(matched_urls), _dump_multi_hash(page_hashes)
+                verdict = (
+                    f"content changed on {len(matched_urls)}/{len(urls)} URLs" if matched
+                    else f"content unchanged across {len(urls)} URLs"
+                )
+            marks = [
+                f"{'!' if r.status in ('error', 'blocked') else ('Δ' if u in matched_urls else '•')} {labels[u]}"
+                for u, r in results
+            ]
+        else:
+            flags = [r.matched for _, r in results]
+            matched = any(flags) if mode == "any" else all(flags)
+            matched_urls = [u for u, r in results if r.matched]
+            content_hash = hashlib.sha256("|".join(page_hashes[u] for u in urls).encode("utf-8")).hexdigest()[:16]
+            verdict = f"{sum(flags)}/{len(urls)} URLs matched (trigger on {mode.upper()})"
+            marks = [
+                f"{'✓' if r.matched else ('!' if r.status in ('error', 'blocked') else '✗')} {labels[u]}"
+                + (f" ({r.status})" if r.status in ("error", "blocked") else "")
+                for u, r in results
+            ]
+
+        if matched:
+            status = "matched"
+        elif failed:
+            status = "blocked" if all(r.status == "blocked" for _, r in failed) else "error"
+        else:
+            status = "ok"
+
+        return ExecutionResult(
+            status=status,
+            matched=matched,
+            summary=f"{verdict}: " + ", ".join(marks),
+            output_excerpt="\n\n".join(
+                f"[{labels[u]}] {r.summary}\n{(r.output_excerpt or '')[:300]}" for u, r in results
+            )[:2000],
+            error="; ".join(f"{labels[u]}: {r.error or r.summary}" for u, r in failed)[:2000],
+            content_hash=content_hash,
+            # A single link: notifiers use `target` as a click URL (ntfy Click header, HA push url).
+            target=matched_urls[0] if matched_urls else urls[0],
+            targets=matched_urls or list(urls),
+            details={
+                "multi_match": mode,
+                "urls": [
+                    {"url": u, "status": r.status, "matched": r.matched, "summary": r.summary, "details": r.details}
+                    for u, r in results
+                ],
+            },
+        )
+
     async def _run_http(self, job: Dict[str, Any]) -> ExecutionResult:
         cfg = job.get("config") or {}
         url = (cfg.get("url") or "").strip()
@@ -645,7 +799,7 @@ class JobExecutor:
                     details=trace,
                 )
 
-            if method == "HEAD" and match_mode != "status_code":
+            if method == "HEAD" and _condition_needs_body(match_mode, cfg.get("match_value", "")):
                 msg = (
                     f"HTTP {status_code}: HEAD requests return headers only (no page content), so the"
                     f" '{match_mode}' condition cannot be checked. Set HTTP Method to GET."
@@ -771,6 +925,9 @@ class JobExecutor:
             "SCHEDULER_JOB_NAME": job["name"],
             "SCHEDULER_JOB_SLUG": job["slug"],
             "SCHEDULER_PREV_HASH": job.get("last_hash") or "",
+            # Let scripts fetch Cloudflare-protected pages the same way HTTP jobs do (see node_fetch.mjs).
+            "SCHEDULER_NODE_BINARY": find_node_binary() or "",
+            "SCHEDULER_NODE_FETCH": NODE_FETCH_SCRIPT,
         }
         temp_path: Optional[str] = None
         try:
@@ -964,6 +1121,7 @@ class JobExecutor:
             "matched": result.matched,
             "summary": result.summary,
             "target": result.target,
+            "targets": "\n".join(result.targets) if result.targets else result.target,
             "excerpt": result.output_excerpt[:300],
             "error": result.error,
             "timestamp": timestamp,

@@ -10,6 +10,9 @@ A generic Home Assistant OS add-on to schedule cron jobs (every 5 minutes or any
   - Fires `cron_scheduler_triggered` (or custom) HA events so you can build any Home Assistant Automation around a job match.
   - Call any HA service (`notify.*`, `script.*`, `tts.*`, `light.*`) or external webhook/ntfy/Discord/Slack/Telegram.
 - **Playwright Chromium Rendering + HTTP/JSON**: Toggle **Render JavaScript / SSR with Headless Chromium** on webpage monitors for client-rendered/SSR-hydrated sites.
+- **Several URLs per job**: put one URL per line in an HTTP/API job and trigger when ANY or ALL of them match, with a per-URL verdict in the summary.
+- **Debuggable runs**: every run stores the request, each fetch attempt, the response (status, headers, body excerpt) and how the condition was evaluated.
+- **Movie Showtime Watch template**: a ready-to-edit Python job that alerts when a movie opens on BookMyShow in a chosen format (e.g. DOLBY CINEMA) on chosen dates.
 - **Generic Python / Bash / Shell Code Runner**: Paste any Python 3 or Bash script directly in the UI. Return JSON `{"matched": true, "summary": "...", "title": "...", "message": "..."}` or use exit codes / stdout rules.
 - **Every-5-Minutes & Standard Cron**: Supports `*/5 * * * *`, `@every 5m`, `@hourly`, `@daily`, and full 5-field cron with timezone support.
 

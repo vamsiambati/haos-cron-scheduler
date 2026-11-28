@@ -159,13 +159,21 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
 
     @app.get("/api/runs", response_model=List[JobRunOut])
     async def list_runs(job_id: Optional[str] = None, limit: int = Query(default=50, ge=1, le=500)):
+        # Lightweight list for the dashboard poll; fetch one run's details via /api/runs/{run_id}.
         return db.list_runs(job_id=job_id, limit=limit)
+
+    @app.get("/api/runs/{run_id}", response_model=JobRunOut)
+    async def get_run(run_id: str):
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return run
 
     @app.get("/api/jobs/{job_id}/runs", response_model=List[JobRunOut])
     async def list_job_runs(job_id: str, limit: int = Query(default=30, ge=1, le=200)):
         if not db.get_job(job_id):
             raise HTTPException(status_code=404, detail="Job not found")
-        return db.list_runs(job_id=job_id, limit=limit)
+        return db.list_runs(job_id=job_id, limit=limit, include_details=True)
 
     # --- Notification Channels ---
 
