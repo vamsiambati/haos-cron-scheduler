@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from app.cron_utils import CronSchedule, next_n_runs, slugify_name
 from app.main import create_app
+from app.scheduler_engine import JobExecutor, build_request_headers
 
 
 class MockServerState:
@@ -30,6 +32,7 @@ class MockServerState:
     received_ha_calls: List[Dict[str, Any]] = []
     received_ha_states: List[Dict[str, Any]] = []
     received_ha_events: List[Dict[str, Any]] = []
+    last_page_headers: Dict[str, str] = {}
 
 
 class _MockHandler(BaseHTTPRequestHandler):
@@ -38,6 +41,7 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/page":
+            MockServerState.last_page_headers = {k.lower(): v for k, v in self.headers.items()}
             body = MockServerState.html_body.encode("utf-8")
             self.send_response(MockServerState.html_status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -393,6 +397,29 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         runs = self.client.get(f"/api/jobs/{job_id}/runs").json()
         self.assertEqual(len(runs), 4)
+
+    def test_plain_http_clients_send_api_client_headers(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        for client in ("httpx", "curl"):
+            with self.subTest(client=client):
+                MockServerState.last_page_headers = {}
+                job = {"config": {"url": f"{self.base_url}/page", "http_client": client,
+                                  "match_mode": "contains_all", "match_value": "Coming Soon"}}
+                result = asyncio.run(executor._run_http(job))
+                self.assertEqual(result.status, "matched", result.summary)
+                ua = MockServerState.last_page_headers.get("user-agent", "")
+                self.assertTrue(ua.startswith("PostmanRuntime/"), ua)
+                self.assertNotIn("python-httpx", ua)
+
+        MockServerState.last_page_headers = {}
+        job = {"config": {"url": f"{self.base_url}/page", "http_client": "curl",
+                          "headers": {"user-agent": "MyAgent/1.0", "X-Test": "yes"}}}
+        asyncio.run(executor._run_http(job))
+        self.assertEqual(MockServerState.last_page_headers.get("user-agent"), "MyAgent/1.0")
+        self.assertEqual(MockServerState.last_page_headers.get("x-test"), "yes")
+
+        merged = build_request_headers({"USER-AGENT": "X"})
+        self.assertEqual([k for k in merged if k.lower() == "user-agent"], ["USER-AGENT"])
 
 
 if __name__ == "__main__":

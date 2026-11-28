@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -28,6 +29,15 @@ from app.notifiers import (
 )
 
 logger = logging.getLogger("scheduler.engine")
+
+# Plain HTTP requests identify like a regular API client (Postman/Insomnia) instead of httpx's
+# default "python-httpx/x.y" user-agent, which Cloudflare and other WAFs commonly reject outright.
+# Any key in a job's custom headers overrides these (case-insensitive).
+DEFAULT_HTTP_HEADERS: Dict[str, str] = {
+    "User-Agent": "PostmanRuntime/7.43.0",
+    "Accept": "*/*",
+    "Cache-Control": "no-cache",
+}
 
 CLOUDFLARE_SIGNATURES = (
     "attention required! | cloudflare",
@@ -73,6 +83,40 @@ def is_antibot_response(status_code: int, headers: Mapping[str, str], body: str)
             if sig in lowered:
                 return True, f"HTTP {status_code}: target site returned an anti-bot/Cloudflare challenge page"
     return False, ""
+
+
+def build_request_headers(custom: Any) -> Dict[str, str]:
+    """Merge job-supplied headers over DEFAULT_HTTP_HEADERS, matching header names case-insensitively."""
+    headers = dict(DEFAULT_HTTP_HEADERS)
+    if isinstance(custom, dict):
+        for key, value in custom.items():
+            name = str(key)
+            for existing in [k for k in headers if k.lower() == name.lower()]:
+                del headers[existing]
+            headers[name] = str(value)
+    return headers
+
+
+def _parse_curl_header_dump(raw: str) -> httpx.Headers:
+    """Return the headers of the final response from a curl --dump-header file (skips redirects/100s)."""
+    blocks = [b for b in re.split(r"\r?\n\r?\n", raw) if b.strip().startswith("HTTP/")]
+    if not blocks:
+        return httpx.Headers()
+    pairs: List[Tuple[str, str]] = []
+    for line in blocks[-1].splitlines()[1:]:
+        if ":" in line:
+            name, _, value = line.partition(":")
+            pairs.append((name.strip(), value.strip()))
+    return httpx.Headers(pairs)
+
+
+def _decode_body(data: bytes, content_type: str) -> str:
+    match = re.search(r"charset=([\w.-]+)", content_type or "", re.IGNORECASE)
+    encoding = match.group(1) if match else "utf-8"
+    try:
+        return data.decode(encoding, errors="replace")
+    except LookupError:
+        return data.decode("utf-8", errors="replace")
 
 
 def extract_json_path(data: Any, path: str) -> Any:
@@ -335,14 +379,84 @@ class JobExecutor:
             raise ValueError("URL is required")
         method = (cfg.get("method") or "GET").upper()
         timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25"))
-        headers: Dict[str, str] = {}
-        if isinstance(cfg.get("headers"), dict):
-            headers.update({str(k): str(v) for k, v in cfg["headers"].items()})
+        headers = build_request_headers(cfg.get("headers"))
 
         body = cfg.get("body")
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             resp = await client.request(method, url, headers=headers, content=body if body else None)
             return resp.status_code, resp.headers, resp.text
+
+    async def _fetch_curl(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Fetch with the system curl binary (libcurl TLS/HTTP2 stack, the same one Insomnia uses)."""
+        url = (cfg.get("url") or "").strip()
+        if not url:
+            raise ValueError("URL is required")
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            raise RuntimeError("curl is not installed in this environment; switch the job's HTTP client to httpx")
+        method = (cfg.get("method") or "GET").upper()
+        timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25"))
+        headers = build_request_headers(cfg.get("headers"))
+        body = cfg.get("body")
+        body_bytes = str(body).encode("utf-8") if body else None
+
+        with tempfile.TemporaryDirectory(prefix="cron-curl-") as tmp:
+            header_file = os.path.join(tmp, "headers")
+            body_file = os.path.join(tmp, "body")
+            args = [
+                curl_bin,
+                "--silent",
+                "--show-error",
+                "--location",
+                "--compressed",
+                "--max-time", str(timeout),
+                "--dump-header", header_file,
+                "--output", body_file,
+                "--write-out", "%{http_code}",
+            ]
+            if method == "HEAD":
+                args.append("--head")
+            elif method != "GET" or body_bytes:
+                args += ["--request", method]
+            for name, value in headers.items():
+                args += ["--header", f"{name}: {value}"]
+            if body_bytes:
+                args += ["--data-binary", "@-"]
+            args += ["--url", url]
+
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=asyncio.subprocess.PIPE if body_bytes else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(body_bytes), timeout=timeout + 5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError(f"curl timed out after {timeout:.0f}s")
+            if proc.returncode != 0:
+                err = stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"curl exited with code {proc.returncode}: {err}")
+
+            resp_headers = httpx.Headers()
+            if os.path.exists(header_file):
+                with open(header_file, "r", encoding="latin-1") as fh:
+                    resp_headers = _parse_curl_header_dump(fh.read())
+            data = b""
+            if os.path.exists(body_file):
+                with open(body_file, "rb") as fh:
+                    data = fh.read()
+            status_code = int(stdout.decode().strip() or 0)
+            return status_code, resp_headers, _decode_body(data, resp_headers.get("content-type", ""))
+
+    async def _fetch_plain(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Non-browser fetch using the job's chosen HTTP client (httpx by default, or curl)."""
+        client = str(cfg.get("http_client") or "httpx").lower()
+        if client == "curl":
+            return await self._fetch_curl(cfg)
+        return await self._fetch_httpx(cfg)
 
     @staticmethod
     def _fetch_playwright_sync(cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
@@ -410,7 +524,7 @@ class JobExecutor:
             if use_js:
                 status_code, headers, raw_text = await self._fetch_playwright(cfg)
             else:
-                status_code, headers, raw_text = await self._fetch_httpx(cfg)
+                status_code, headers, raw_text = await self._fetch_plain(cfg)
 
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
@@ -443,7 +557,7 @@ class JobExecutor:
                 case_sensitive=bool(cfg.get("case_sensitive", False)),
                 prev_hash=job.get("last_hash"),
             )
-            prefix = "[JS] " if use_js else ""
+            prefix = "[JS] " if use_js else ("[curl] " if str(cfg.get("http_client") or "").lower() == "curl" else "")
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,
@@ -465,7 +579,7 @@ class JobExecutor:
         cfg = job.get("config") or {}
         url = (cfg.get("url") or "").strip()
         try:
-            status_code, headers, raw_text = await self._fetch_httpx(cfg)
+            status_code, headers, raw_text = await self._fetch_plain(cfg)
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
                 return ExecutionResult(

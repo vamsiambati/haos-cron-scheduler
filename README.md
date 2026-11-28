@@ -23,3 +23,5 @@ A generic Home Assistant OS add-on to schedule cron jobs (every 5 minutes or any
 ## Note on Cloudflare / Bot-Protected Websites
 
 Playwright Chromium renders JavaScript and SSR pages cleanly, **but** sites protected by Cloudflare anti-bot challenges or CAPTCHAs (such as `in.bookmyshow.com`, which responds with `HTTP 403 Attention Required! | Cloudflare`) cannot be fetched automatically without passing an interactive challenge. This add-on does not bypass CAPTCHAs or anti-bot gates—it detects them cleanly and marks the run as `blocked`.
+
+Plain (non-JS) HTTP and API jobs identify like a regular API client (`User-Agent: PostmanRuntime/...`, `Accept: */*`) rather than the `python-httpx` library default, which many WAFs reject outright. If a page loads in Postman or Insomnia but the job still gets a 403, set the job's **HTTP Client** to `curl`, which uses the same libcurl network stack as Insomnia. Any header you set in **Custom Headers** (including `User-Agent`) overrides the defaults. This is not a challenge bypass: a page that sends a real browser/CAPTCHA challenge is still reported as `blocked`.

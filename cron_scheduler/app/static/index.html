@@ -259,7 +259,15 @@
             </div>
           </div>
 
-          <div class="field span-2">
+          <div class="field" id="wrap-http-client">
+            <label for="job-http-client">HTTP Client <span class="hint">(when not rendering JS)</span></label>
+            <select id="job-http-client">
+              <option value="httpx">Python httpx (default)</option>
+              <option value="curl">curl (same stack as Insomnia)</option>
+            </select>
+          </div>
+
+          <div class="field">
             <label for="job-headers">Custom Headers <span class="hint">(optional JSON)</span></label>
             <input type="text" id="job-headers" placeholder='{"Authorization": "Bearer ..."}'>
           </div>

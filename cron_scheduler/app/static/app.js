@@ -412,6 +412,7 @@ function openJobDialog(job = null) {
   document.getElementById("job-json-path").value = cfg.json_path || "";
   document.getElementById("job-web-value").value = cfg.match_value || "";
   document.getElementById("job-headers").value = cfg.headers ? JSON.stringify(cfg.headers) : "";
+  document.getElementById("job-http-client").value = cfg.http_client === "curl" ? "curl" : "httpx";
 
   const renderJs = Boolean(cfg.render_js);
   document.getElementById("job-render-js").checked = renderJs;
@@ -633,6 +634,7 @@ document.getElementById("job-form").addEventListener("submit", async (e) => {
       method: document.getElementById("job-method").value,
       match_mode: document.getElementById("job-web-mode").value,
       match_value: document.getElementById("job-web-value").value.trim(),
+      http_client: document.getElementById("job-http-client").value,
       ...(jobType === "http" ? {
         css_selector: document.getElementById("job-css").value.trim(),
         render_js: document.getElementById("job-render-js").checked,
