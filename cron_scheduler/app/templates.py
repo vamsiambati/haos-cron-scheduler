@@ -82,7 +82,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
             "summary": "Scrapes daily 24K/22K/18K gold and 999 silver rates from bullions.co.in (India or any city) and emits a JSON payload for a POST webhook.",
             "payload": {
                 "name": "Bullions Gold & Silver Rates (India)",
-                "description": "Scrapes bullions.co.in rates and prepares the JSON body for a POST webhook (set webhook Body to {{message}}).",
+                "description": "Scrapes bullions.co.in rates and prepares a friendly summary for Telegram plus {{payload}} JSON for a POST webhook.",
                 "enabled": False,
                 "job_type": "command",
                 "cron_expr": "0 9 * * *",
@@ -102,7 +102,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "fire_ha_event": True,
                 "ha_event_name": "cron_scheduler_triggered",
                 "message_title": "{{job_name}}",
-                "message_template": "{{summary}}",
+                "message_template": "{{summary}}\n\nSource: {{target}}",
             },
         },
         {

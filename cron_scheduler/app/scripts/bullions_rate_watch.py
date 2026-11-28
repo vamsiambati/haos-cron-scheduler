@@ -1,10 +1,12 @@
-"""Bullions.co.in rate scraper: fetch gold (24K/22K/18K) and silver (999) rates and emit a webhook JSON body.
+"""Bullions.co.in rate scraper: fetch gold (24K/22K/18K) and silver (999) rates for Telegram & Webhook.
 
 Paste into a Cron Scheduler "Custom Code" job (runtime: Python 3) and edit the settings below.
-Attach a Webhook channel (`POST`) with header `{"x-webhook-secret": "YOUR_APP_SECRET"}` and body `{{message}}`.
+Attach a Webhook channel (`POST`) with header `{"x-webhook-secret": "YOUR_APP_SECRET"}` and body `{{payload}}`,
+and/or a Telegram channel using `{{summary}}` in Notification Body.
 
-Output: a JSON line {"matched", "summary", "title", "message", "target"} for the scheduler;
-`message` holds the serialized JSON payload for the webhook body, and diagnostic logs go to stderr.
+Output: a JSON line {"matched", "summary", "title", "message", "payload", "target"} for the scheduler;
+`summary` holds the friendly rate lines (used by Telegram/UI), `payload` holds the structured JSON for the webhook body,
+and diagnostic logs go to stderr.
 """
 
 from html.parser import HTMLParser
@@ -215,16 +217,18 @@ def main():
 
     gold = rates["gold"]
     summary = (
-        f"{city_label} ({rates['date']}): "
-        f"Gold 24K {format_inr(gold['24k']['10g'])}/10g ({format_inr(gold['24k']['1g'])}/g), "
-        f"22K {format_inr(gold['22k']['10g'])}/10g, "
-        f"Silver 999 {format_inr(rates['silver_kg'])}/kg"
+        f"{city_label} Bullion Rates ({rates['date']})\n"
+        f"Gold 24K: {format_inr(gold['24k']['1g'])}/g ({format_inr(gold['24k']['10g'])}/10g)\n"
+        f"Gold 22K: {format_inr(gold['22k']['1g'])}/g ({format_inr(gold['22k']['10g'])}/10g)\n"
+        f"Gold 18K: {format_inr(gold['18k']['1g'])}/g ({format_inr(gold['18k']['10g'])}/10g)\n"
+        f"Silver 999: ₹{rates['silver_g']}/g ({format_inr(rates['silver_kg'])}/kg)"
     )
     print(json.dumps({
         "matched": True,
         "summary": summary,
-        "title": f"{city_label} Bullion Rates ({rates['date']})",
-        "message": json.dumps(payload),
+        "title": None,
+        "message": None,
+        "payload": payload,
         "target": url,
     }))
 

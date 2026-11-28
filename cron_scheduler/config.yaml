@@ -1,5 +1,5 @@
 name: "Cron Scheduler & Notifier"
-version: "1.1.15"
+version: "1.1.16"
 slug: "cron_scheduler"
 description: "Schedule cron jobs (HTTP + headless Chromium JS rendering, JSON APIs, inline Python/Bash scripts, reminders) with Home Assistant native event triggers, entity states, and multi-channel notifications."
 arch:

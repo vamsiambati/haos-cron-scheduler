@@ -63,6 +63,7 @@ class ExecutionResult:
     target: str = ""
     custom_title: Optional[str] = None
     custom_message: Optional[str] = None
+    custom_payload: Any = None
     details: Dict[str, Any] = field(default_factory=dict)
     targets: List[str] = field(default_factory=list)  # every relevant URL (multi-URL jobs); `target` stays one link
 
@@ -1006,6 +1007,7 @@ class JobExecutor:
                     target=str(parsed_json.get("target") or target_label),
                     custom_title=parsed_json.get("title"),
                     custom_message=parsed_json.get("message"),
+                    custom_payload=parsed_json.get("payload"),
                     details=cmd_details,
                 )
 
@@ -1113,6 +1115,14 @@ class JobExecutor:
             logger.warning("Job %s triggered notification but no enabled channels matched", job["name"])
             return False
 
+        payload_val = result.custom_payload
+        if isinstance(payload_val, (dict, list)):
+            payload_str = json.dumps(payload_val)
+        elif payload_val is not None:
+            payload_str = str(payload_val)
+        else:
+            payload_str = ""
+
         context = {
             "job_id": job["id"],
             "job_name": job["name"],
@@ -1124,6 +1134,7 @@ class JobExecutor:
             "targets": "\n".join(result.targets) if result.targets else result.target,
             "excerpt": result.output_excerpt[:300],
             "error": result.error,
+            "payload": payload_str,
             "timestamp": timestamp,
         }
         title = result.custom_title or render_template(job.get("message_title") or "Cron Alert: {{job_name}}", context)

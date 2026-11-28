@@ -50,7 +50,7 @@ When creating or updating a **`command`** job (`Runtime: Python 3` or `Bash`):
 
 ## Development & Verification Workflow
 
-1. **Keep versions in sync**: Whenever releasing changes for HAOS to rebuild, bump `version` in **both** [cron_scheduler/config.yaml](../../../cron_scheduler/config.yaml) and [cron_scheduler/app/\_\_init\_\_.py](../../../cron_scheduler/app/__init__.py).
+1. **Always bump & sync versions for new changes**: Whenever making new changes under `cron_scheduler/`, check `git diff HEAD -- cron_scheduler/config.yaml cron_scheduler/app/__init__.py` first: if there is **no** uncommitted version change yet, bump `version` (patch increment) in **both** [cron_scheduler/config.yaml](../../../cron_scheduler/config.yaml) and [cron_scheduler/app/\_\_init\_\_.py](../../../cron_scheduler/app/__init__.py); if an uncommitted version change already exists, leave it as-is and do **not** bump again.
 2. **Keep Docker & Playwright pinned**: Keep the tag in [cron_scheduler/Dockerfile](../../../cron_scheduler/Dockerfile) (`mcr.microsoft.com/playwright/python:vX.Y.Z-noble`) aligned with `playwright==X.Y.Z` in [cron_scheduler/requirements.txt](../../../cron_scheduler/requirements.txt), and keep `--loop asyncio` in [cron_scheduler/run.sh](../../../cron_scheduler/run.sh).
 3. **Verify locally before committing**:
    ```sh

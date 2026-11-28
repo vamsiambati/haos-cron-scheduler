@@ -1081,8 +1081,18 @@ class WebhookCustomizationTests(unittest.TestCase):
         india_res = run("India", "per_gram")
         self.assertEqual(fetched_urls[-1], "https://bullions.co.in/")
         self.assertTrue(india_res["matched"])
+        self.assertIsNone(india_res["title"])
+        self.assertIsNone(india_res["message"])
         self.assertEqual(
-            json.loads(india_res["message"]),
+            india_res["summary"],
+            "India Bullion Rates (2026-11-29)\n"
+            "Gold 24K: ₹14,300/g (₹1,43,000/10g)\n"
+            "Gold 22K: ₹13,110/g (₹1,31,100/10g)\n"
+            "Gold 18K: ₹10,725/g (₹1,07,250/10g)\n"
+            "Silver 999: ₹95/g (₹95,000/kg)",
+        )
+        self.assertEqual(
+            india_res["payload"],
             {
                 "date": "2026-11-29",
                 "city": "India",
@@ -1095,8 +1105,10 @@ class WebhookCustomizationTests(unittest.TestCase):
 
         hyd_res = run("Hyderabad", "per_10g")
         self.assertEqual(fetched_urls[-1], "https://bullions.co.in/location/hyderabad/")
+        self.assertIsNone(hyd_res["title"])
+        self.assertIsNone(hyd_res["message"])
         self.assertEqual(
-            json.loads(hyd_res["message"]),
+            hyd_res["payload"],
             {
                 "city": "Hyderabad",
                 "source": "bullions.co.in",
@@ -1104,6 +1116,57 @@ class WebhookCustomizationTests(unittest.TestCase):
                 "silver": {"unit": "per_kg", "999": "₹95,000"},
             },
         )
+
+        # Dispatching one run sends friendly summary to Telegram-style body and JSON {{payload}} to Webhook
+        from app.db import SchedulerDB
+        from app.models import ChannelPayload, JobPayload
+        from app.notifiers import NotificationDispatcher
+        from app.scheduler_engine import ExecutionResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SchedulerDB(os.path.join(tmpdir, "bullion_dispatch.db"))
+            ch_hook = db.create_channel(ChannelPayload(
+                name="Bullion Hook",
+                channel_type="webhook",
+                is_default=False,
+                config={"url": self.url, "method": "POST", "body": "{{payload}}"},
+            ))
+            ch_text = db.create_channel(ChannelPayload(
+                name="Text Hook",
+                channel_type="webhook",
+                is_default=False,
+                config={"url": self.url, "method": "POST", "body": "{{title}}\n\n{{message}}"},
+            ))
+            job = db.create_job(JobPayload(
+                name="India Gold Watch",
+                job_type="command",
+                cron_expr="0 9 * * *",
+                channel_ids=[ch_hook["id"], ch_text["id"]],
+                message_title="{{job_name}}",
+                message_template="{{summary}}",
+                config={"runtime": "python", "script": "pass"},
+            ))
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            executor = JobExecutor(db, NotificationDispatcher())
+            sent = asyncio.run(executor._dispatch_notifications(
+                job,
+                ExecutionResult(
+                    status="matched",
+                    matched=True,
+                    summary=india_res["summary"],
+                    target=india_res["target"],
+                    custom_title=india_res["title"],
+                    custom_message=india_res["message"],
+                    custom_payload=india_res["payload"],
+                ),
+                "2026-11-29T01:20:00Z",
+            ))
+            self.assertTrue(sent)
+            self.assertEqual(json.loads(self.captured[-2]["raw"]), india_res["payload"])
+            self.assertEqual(self.captured[-1]["raw"], f"India Gold Watch\n\n{india_res['summary']}")
 
     def test_job_webhook_override_merges_headers_and_overrides_body(self) -> None:
         from app.db import SchedulerDB

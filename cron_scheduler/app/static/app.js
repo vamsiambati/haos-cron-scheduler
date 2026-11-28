@@ -798,7 +798,7 @@ function renderJobWebhookOverrides(savedOverrides = null) {
           </div>
           ${isPost ? `
           <div class="field span-2">
-            <label>Body (JSON or Text) <span class="hint">(optional; supports {{title}}, {{message}}, {{summary}}, {{matched}}, {{target}}, {{job_name}}, {{timestamp}}, {{#if matched}}...{{/if}})</span></label>
+            <label>Body (JSON or Text) <span class="hint">(optional; supports {{title}}, {{message}}, {{summary}}, {{payload}}, {{matched}}, {{target}}, {{job_name}}, {{timestamp}}, {{#if matched}}...{{/if}})</span></label>
             <textarea class="mono code-area" data-webhook-body rows="4" placeholder='{"title": "{{title}}", "message": "{{message}}", "matched": {{matched}}, "url": "{{target}}"}'>${escapeHtml(bodyVal)}</textarea>
           </div>` : `<div class="field span-2"><span class="hint">GET webhooks do not send a request body.</span></div>`}
         </div>
@@ -939,7 +939,7 @@ function renderChannelDynamicFields(type, cfg = {}) {
           <textarea id="ch-webhook-headers" class="mono code-area" rows="2" placeholder='{"Authorization": "Bearer ...", "X-Job": "{{job_slug}}"}'>${escapeHtml(rawHeaders)}</textarea>
         </div>
         <div class="field span-2" id="ch-webhook-body-wrap" ${method === "POST" ? "" : "hidden"}>
-          <label for="ch-webhook-body">Body (JSON or Text) <span class="hint">(POST only; leave blank for default JSON payload; supports {{title}}, {{message}}, {{summary}}, {{matched}}, {{target}}, {{#if matched}}...{{/if}})</span></label>
+          <label for="ch-webhook-body">Body (JSON or Text) <span class="hint">(POST only; leave blank for default JSON payload; supports {{title}}, {{message}}, {{summary}}, {{payload}}, {{matched}}, {{target}}, {{#if matched}}...{{/if}})</span></label>
           <textarea id="ch-webhook-body" class="mono code-area" rows="4" placeholder='{"title": "{{title}}", "message": "{{message}}", "matched": {{matched}}, "url": "{{target}}"}'>${escapeHtml(rawBody)}</textarea>
         </div>
       </div>`;
