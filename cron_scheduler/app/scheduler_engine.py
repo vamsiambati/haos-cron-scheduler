@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -60,7 +59,7 @@ class ExecutionResult:
 def playwright_available() -> bool:
     """Return True if Playwright Python bindings are importable."""
     try:
-        import playwright.async_api  # noqa: F401
+        import playwright.sync_api  # noqa: F401
 
         return True
     except ImportError:
@@ -244,6 +243,7 @@ class JobExecutor:
     def __init__(self, db: SchedulerDB, dispatcher: NotificationDispatcher):
         self.db = db
         self.dispatcher = dispatcher
+        self._browser_sem = asyncio.Semaphore(2)
 
     async def execute_job(self, job: Dict[str, Any], force_notify_test: bool = False) -> Dict[str, Any]:
         started_dt = datetime.now(timezone.utc)
@@ -348,10 +348,11 @@ class JobExecutor:
             resp = await client.request(method, url, headers=headers, content=body if body else None)
             return resp.status_code, resp.headers, resp.text
 
-    async def _fetch_playwright(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
-        """Render a JS/SSR webpage using standard Playwright Chromium (no anti-bot bypasses)."""
+    @staticmethod
+    def _fetch_playwright_sync(cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Render a JS/SSR webpage using sync Playwright in an isolated worker thread."""
         try:
-            from playwright.async_api import async_playwright
+            from playwright.sync_api import sync_playwright
         except ImportError as exc:
             raise RuntimeError(
                 "Playwright is not installed in this environment. Run inside the HAOS add-on container or install playwright."
@@ -363,22 +364,9 @@ class JobExecutor:
         timeout_ms = int(float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25")) * 1000)
         wait_selector = (cfg.get("wait_for_selector") or "").strip()
         wait_ms = int(cfg.get("wait_ms") or 1500)
-        exec_path = next(
-            (
-                p
-                for p in (
-                    os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"),
-                    "/usr/bin/chromium",
-                    "/usr/bin/chromium-browser",
-                    shutil.which("chromium"),
-                    shutil.which("chromium-browser"),
-                )
-                if p and os.path.exists(p)
-            ),
-            None,
-        )
+        exec_path = (os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or "").strip()
 
-        async with async_playwright() as p:
+        with sync_playwright() as p:
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
                 "args": [
@@ -387,38 +375,36 @@ class JobExecutor:
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                 ],
-                "env": {
-                    **os.environ,
-                    "HOME": "/tmp",
-                    "XDG_CONFIG_HOME": "/tmp/.chromium-config",
-                    "XDG_CACHE_HOME": "/tmp/.chromium-cache",
-                    "DBUS_SESSION_BUS_ADDRESS": "/dev/null",
-                },
             }
-            if exec_path:
+            if exec_path and os.path.exists(exec_path):
                 launch_kwargs["executable_path"] = exec_path
-            browser = await p.chromium.launch(**launch_kwargs)
+            browser = p.chromium.launch(**launch_kwargs)
             try:
                 context_kwargs: Dict[str, Any] = {}
                 if isinstance(cfg.get("headers"), dict):
                     context_kwargs["extra_http_headers"] = {str(k): str(v) for k, v in cfg["headers"].items()}
-                ctx = await browser.new_context(**context_kwargs)
-                page = await ctx.new_page()
-                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                ctx = browser.new_context(**context_kwargs)
+                page = ctx.new_page()
+                response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                 try:
-                    await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
+                    page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
                 except Exception:
                     pass
                 if wait_selector:
-                    await page.wait_for_selector(wait_selector, timeout=min(timeout_ms, 10000))
+                    page.wait_for_selector(wait_selector, timeout=min(timeout_ms, 10000))
                 elif wait_ms > 0:
-                    await page.wait_for_timeout(min(wait_ms, 10000))
-                content = await page.content()
+                    page.wait_for_timeout(min(wait_ms, 10000))
+                content = page.content()
                 status_code = response.status if response else 200
                 resp_headers = response.headers if response else {}
                 return status_code, resp_headers, content
             finally:
-                await browser.close()
+                browser.close()
+
+    async def _fetch_playwright(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Run Playwright Chromium bounded by a concurrency semaphore to prevent OOM."""
+        async with self._browser_sem:
+            return await asyncio.to_thread(self._fetch_playwright_sync, cfg)
 
     async def _run_http(self, job: Dict[str, Any]) -> ExecutionResult:
         cfg = job.get("config") or {}

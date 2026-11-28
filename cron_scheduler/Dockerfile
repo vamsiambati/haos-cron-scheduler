@@ -1,14 +1,11 @@
-FROM python:3.12-slim-bookworm
+FROM mcr.microsoft.com/playwright/python:v1.57.0-noble
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    DEBIAN_FRONTEND=noninteractive \
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+    DEBIAN_FRONTEND=noninteractive
 
-# Install tini, shell utilities, timezone data, and Debian's native Chromium
-# (Debian glibc supports Playwright's bundled Node.js driver without musl issues)
+# Install tini and lightweight CLI utilities for run.sh and shell/bash jobs
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         tini \
@@ -16,9 +13,6 @@ RUN apt-get update \
         curl \
         jq \
         tzdata \
-        ca-certificates \
-        chromium \
-        fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/scheduler
