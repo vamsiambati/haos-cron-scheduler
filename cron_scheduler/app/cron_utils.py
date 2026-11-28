@@ -12,8 +12,6 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
-import pytz
-
 CRON_MACROS: Dict[str, str] = {
     "@yearly": "0 0 1 1 *",
     "@annually": "0 0 1 1 *",
@@ -75,6 +73,8 @@ def get_tz(tz_name: str):
         except Exception:
             pass
     try:
+        import pytz  # Optional fallback if zoneinfo/tzdata is unavailable
+
         return pytz.timezone(name)
     except Exception as exc:
         raise ValueError(f"Unknown timezone: {tz_name!r}") from exc
