@@ -29,10 +29,6 @@ from app.notifiers import (
 
 logger = logging.getLogger("scheduler.engine")
 
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (compatible; HAOS-Cron-Scheduler/1.1; +https://www.home-assistant.io)"
-)
-
 CLOUDFLARE_SIGNATURES = (
     "attention required! | cloudflare",
     "cf-error-details",
@@ -339,7 +335,7 @@ class JobExecutor:
             raise ValueError("URL is required")
         method = (cfg.get("method") or "GET").upper()
         timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25"))
-        headers: Dict[str, str] = {"User-Agent": DEFAULT_USER_AGENT}
+        headers: Dict[str, str] = {}
         if isinstance(cfg.get("headers"), dict):
             headers.update({str(k): str(v) for k, v in cfg["headers"].items()})
 
