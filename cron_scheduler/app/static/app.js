@@ -295,22 +295,71 @@ function renderChannels() {
   }).join("");
 }
 
+function renderRunDetails(d, key = "") {
+  if (!d || !Object.keys(d).length) return "";
+  const keyAttr = (suffix) => (key ? ` data-key="${escapeHtml(key + suffix)}"` : "");
+  const fmt = (v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : String(v));
+  const kv = (obj) => {
+    const rows = Object.entries(obj).filter(([, v]) => v !== null && v !== undefined && v !== "");
+    return rows.length
+      ? `<dl class="kv">${rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(fmt(v))}</dd>`).join("")}</dl>`
+      : "";
+  };
+  const headerBlock = (h) => (h && Object.keys(h).length
+    ? `<pre class="excerpt">${escapeHtml(Object.entries(h).map(([k, v]) => `${k}: ${v}`).join("\n"))}</pre>`
+    : "");
+  const textBlock = (label, text) => (text
+    ? `<p class="muted">${escapeHtml(label)}</p><pre class="excerpt">${escapeHtml(text)}</pre>`
+    : "");
+
+  const parts = [];
+  if (d.request) {
+    const { headers, ...rest } = d.request;
+    parts.push(`<h4>Request</h4>${kv(rest)}${headerBlock(headers)}`);
+  }
+  if (Array.isArray(d.attempts) && d.attempts.length) {
+    const items = d.attempts.map((a) => {
+      const outcome = a.error
+        ? `error: ${a.error}`
+        : `HTTP ${a.status}, ${a.body_chars} chars${a.blocked ? ", blocked by anti-bot page" : ""}`;
+      return `<li>${escapeHtml(a.fetcher)}: ${escapeHtml(outcome)} (${a.ms ?? "?"} ms)</li>`;
+    }).join("");
+    parts.push(`<h4>Attempts</h4><ol class="attempts">${items}</ol>`);
+  }
+  if (d.response) {
+    const { headers, body_excerpt: body, ...rest } = d.response;
+    parts.push(`<h4>Response</h4>${kv(rest)}${headerBlock(headers)}${textBlock(`Body (first ${(body || "").length} chars)`, body)}`);
+  }
+  if (d.evaluation) parts.push(`<h4>Evaluation</h4>${kv(d.evaluation)}`);
+  if (d.command) {
+    const { stdout, stderr, ...rest } = d.command;
+    parts.push(`<h4>Command</h4>${kv(rest)}${textBlock("stdout", stdout)}${textBlock("stderr", stderr)}`);
+  }
+  parts.push(`<details${keyAttr(":raw")}><summary class="muted">Raw JSON</summary><pre class="excerpt">${escapeHtml(JSON.stringify(d, null, 2))}</pre></details>`);
+  return `<details class="run-details"${keyAttr("")}><summary>Request &amp; response details</summary>${parts.join("")}</details>`;
+}
+
 function renderRuns() {
   const tbody = document.getElementById("runs-tbody");
   if (!state.runs.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">No job executions recorded yet.</td></tr>`;
     return;
   }
+  // Auto-refresh rebuilds this table; keep any expanded run details open across re-renders.
+  const openKeys = new Set([...tbody.querySelectorAll("details[data-key][open]")].map((el) => el.dataset.key));
   tbody.innerHTML = state.runs.map((run) => `
     <tr>
       <th scope="row">${escapeHtml(run.job_name || run.job_id)}</th>
       <td>${escapeHtml(fmtDate(run.started_at))}</td>
       <td>${statusPill(run.status)}</td>
       <td>${run.notified ? '<span class="pill pill-ok">Sent</span>' : "No"}</td>
-      <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}</td>
+      <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}${renderRunDetails(run.details, run.id)}</td>
       <td>${run.duration_ms} ms</td>
     </tr>
   `).join("");
+  tbody.querySelectorAll("details[data-key]").forEach((el) => {
+    if (openKeys.has(el.dataset.key)) el.open = true;
+  });
 }
 
 const WEB_MODES = {
@@ -783,6 +832,7 @@ document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
             <p>${escapeHtml(r.summary)}</p>
             ${r.error ? `<p class="error-msg" style="display:block">${escapeHtml(r.error)}</p>` : ""}
             ${r.output_excerpt ? `<pre class="excerpt">${escapeHtml(r.output_excerpt)}</pre>` : ""}
+            ${renderRunDetails(r.details)}
           </div>
         `).join("")
         : `<p class="muted">No runs recorded for this job yet.</p>`;

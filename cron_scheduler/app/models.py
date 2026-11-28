@@ -109,6 +109,7 @@ class JobRunOut(BaseModel):
     summary: str
     output_excerpt: str = ""
     error: str = ""
+    details: Dict[str, Any] = Field(default_factory=dict)
 
 
 class CronPreviewRequest(BaseModel):

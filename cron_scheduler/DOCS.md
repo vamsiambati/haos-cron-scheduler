@@ -51,6 +51,15 @@ Every job automatically integrates with Home Assistant (when `homeassistant_api:
   ```
 - **Action Channels**: `ha_notify`, `ha_persistent`, `ha_service` (call any script/light/TTS service), `ha_event`, `webhook`, `ntfy`, `discord`, `slack`, and `telegram`.
 
+## Debugging Runs
+
+Every run keeps a **Request & response details** record, shown under each run in the Runs tab and in a job's **Logs** dialog:
+
+- **HTTP / API jobs:** the request (method, URL, HTTP client, headers sent, with `Authorization`/`Cookie`/API-key values masked), each fetch attempt with its status, size and timing (including Node.js retries), the final response (status, final URL after redirects, all response headers, and the first 4,000 characters of the body), and how the condition was evaluated (mode, keywords, CSS selector matches, extracted text length).
+- **Code / command jobs:** the exit code plus stdout and stderr (up to 8,000 characters each).
+
+Keyword conditions need a body, so a `HEAD` request with a keyword condition is reported as an error telling you to switch to `GET`.
+
 ## Cron Expression Syntax
 
 Supports standard 5-field cron expressions (`minute hour dom month dow`) plus macros and `@every` intervals:

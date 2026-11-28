@@ -14,6 +14,34 @@ from app.cron_utils import CronSchedule, slugify_name
 from app.models import ChannelPayload, JobPayload
 
 
+MAX_DETAILS_BYTES = 64_000
+
+
+def _dump_details(details: Optional[Dict[str, Any]]) -> str:
+    """Serialize run details for storage, trimming the response body excerpt if the record is too large."""
+    if not details:
+        return "{}"
+    raw = json.dumps(details, default=str)
+    if len(raw) > MAX_DETAILS_BYTES:
+        trimmed = json.loads(raw)
+        resp = trimmed.get("response")
+        if isinstance(resp, dict):
+            resp["body_excerpt"] = str(resp.get("body_excerpt", ""))[:1000]
+            resp["headers"] = dict(list((resp.get("headers") or {}).items())[:40])
+        raw = json.dumps(trimmed, default=str)
+        if len(raw) > MAX_DETAILS_BYTES:
+            raw = json.dumps({"truncated": True, "note": "run details exceeded storage limit"})
+    return raw
+
+
+def _load_details(raw: Optional[str]) -> Dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -92,6 +120,7 @@ class SchedulerDB:
                     summary TEXT NOT NULL DEFAULT '',
                     output_excerpt TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
+                    details TEXT NOT NULL DEFAULT '{}',
                     FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
                 );
 
@@ -107,6 +136,9 @@ class SchedulerDB:
                 conn.execute("ALTER TABLE jobs ADD COLUMN fire_ha_event INTEGER NOT NULL DEFAULT 1")
             if "ha_event_name" not in existing_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN ha_event_name TEXT NOT NULL DEFAULT 'cron_scheduler_triggered'")
+            run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(job_runs)").fetchall()}
+            if "details" not in run_cols:
+                conn.execute("ALTER TABLE job_runs ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
 
     def ensure_default_channel(self, default_service: str = "notify.notify") -> None:
         """Seed a default Home Assistant notify channel on fresh install."""
@@ -310,15 +342,17 @@ class SchedulerDB:
         error: str,
         next_run_at: Optional[str],
         last_hash: Optional[str],
+        details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         run_id = str(uuid.uuid4())
+        details_json = _dump_details(details)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO job_runs (
                     id, job_id, started_at, finished_at, duration_ms,
-                    status, matched, notified, summary, output_excerpt, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, matched, notified, summary, output_excerpt, error, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -332,6 +366,7 @@ class SchedulerDB:
                     summary,
                     output_excerpt[:4000],
                     error[:2000],
+                    details_json,
                 ),
             )
             if notified:
@@ -374,6 +409,7 @@ class SchedulerDB:
             "summary": summary,
             "output_excerpt": output_excerpt[:4000],
             "error": error[:2000],
+            "details": json.loads(details_json),
         }
 
     def list_runs(self, job_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
@@ -416,6 +452,7 @@ class SchedulerDB:
                     "summary": r["summary"],
                     "output_excerpt": r["output_excerpt"],
                     "error": r["error"],
+                    "details": _load_details(r["details"]),
                 }
                 for r in rows
             ]

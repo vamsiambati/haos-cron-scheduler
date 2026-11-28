@@ -13,7 +13,7 @@ import shutil
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -63,6 +63,7 @@ class ExecutionResult:
     target: str = ""
     custom_title: Optional[str] = None
     custom_message: Optional[str] = None
+    details: Dict[str, Any] = field(default_factory=dict)
 
 
 def playwright_available() -> bool:
@@ -123,6 +124,29 @@ def _decode_body(data: bytes, content_type: str) -> str:
         return data.decode(encoding, errors="replace")
     except LookupError:
         return data.decode("utf-8", errors="replace")
+
+
+SENSITIVE_HEADERS = {"authorization", "cookie", "proxy-authorization", "x-api-key", "api-key", "x-auth-token"}
+BODY_EXCERPT_CHARS = 4000
+
+
+def redact_headers(headers: Mapping[str, str]) -> Dict[str, str]:
+    """Copy of request headers safe to store in run history (credential values masked)."""
+    return {str(k): ("***" if str(k).lower() in SENSITIVE_HEADERS else str(v)) for k, v in headers.items()}
+
+
+def response_details(
+    via: str, status_code: int, headers: Mapping[str, str], text: str, final_url: Optional[str]
+) -> Dict[str, Any]:
+    return {
+        "fetcher": via,
+        "status": status_code,
+        "final_url": final_url,
+        "content_type": str(headers.get("content-type", "")),
+        "body_chars": len(text),
+        "headers": {str(k): str(v) for k, v in headers.items()},
+        "body_excerpt": text[:BODY_EXCERPT_CHARS],
+    }
 
 
 def extract_json_path(data: Any, path: str) -> Any:
@@ -358,6 +382,7 @@ class JobExecutor:
             summary=result.summary,
             output_excerpt=result.output_excerpt,
             error=result.error,
+            details=result.details,
             next_run_at=next_run_iso,
             last_hash=result.content_hash,
         )
@@ -379,7 +404,9 @@ class JobExecutor:
             error=f"Unknown job_type: {jtype}",
         )
 
-    async def _fetch_httpx(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+    async def _fetch_httpx(
+        self, cfg: Dict[str, Any], meta: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, Mapping[str, str], str]:
         url = (cfg.get("url") or "").strip()
         if not url:
             raise ValueError("URL is required")
@@ -390,9 +417,13 @@ class JobExecutor:
         body = cfg.get("body")
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             resp = await client.request(method, url, headers=headers, content=body if body else None)
+            if meta is not None:
+                meta["final_url"] = str(resp.url)
             return resp.status_code, resp.headers, resp.text
 
-    async def _fetch_node(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+    async def _fetch_node(
+        self, cfg: Dict[str, Any], meta: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, Mapping[str, str], str]:
         """Fetch with Node.js's built-in https stack (the runtime Postman uses) via app/node_fetch.mjs.
 
         Some Cloudflare-protected sites (e.g. BookMyShow) reject Python's/curl's TLS fingerprint but
@@ -434,6 +465,8 @@ class JobExecutor:
         result = json.loads(stdout)
         resp_headers = httpx.Headers([(str(k), str(v)) for k, v in result.get("headers", [])])
         data = base64.b64decode(result.get("body_b64") or "")
+        if meta is not None:
+            meta["final_url"] = result.get("url")
         return int(result["status"]), resp_headers, _decode_body(data, resp_headers.get("content-type", ""))
 
     @staticmethod
@@ -450,7 +483,7 @@ class JobExecutor:
         return "node" if find_node_binary() else "httpx"
 
     async def _fetch_for_job(
-        self, cfg: Dict[str, Any], use_js: bool = False
+        self, cfg: Dict[str, Any], use_js: bool = False, trace: Optional[Dict[str, Any]] = None
     ) -> Tuple[int, Mapping[str, str], str, str]:
         """Fetch a job's URL and return (status, headers, text, via).
 
@@ -460,36 +493,71 @@ class JobExecutor:
           is what makes Postman-reachable pages (e.g. BookMyShow) work. Both return the server's HTML.
         Render-JS (headless Chromium) results are never swapped for a non-rendered Node fetch, since that
         would feed different content into change detection and negative keyword checks.
+
+        If `trace` is given, it is filled with the request, every attempt, and the final response for run history.
         """
+        trace = trace if trace is not None else {}
+        trace["request"] = {
+            "method": (cfg.get("method") or "GET").upper(),
+            "url": (cfg.get("url") or "").strip(),
+            "render_js": use_js,
+            "http_client": cfg.get("http_client") or "auto",
+            "headers": redact_headers(build_request_headers(cfg.get("headers"))),
+        }
+        attempts: List[Dict[str, Any]] = trace.setdefault("attempts", [])
+
+        async def attempt(name: str, fetch: Any) -> Tuple[int, Mapping[str, str], str]:
+            meta: Dict[str, Any] = {}
+            t0 = time.monotonic()
+            entry: Dict[str, Any] = {"fetcher": name}
+            attempts.append(entry)
+            try:
+                status_code, headers, text = await fetch(cfg, meta)
+            except Exception as exc:
+                entry.update(ms=int((time.monotonic() - t0) * 1000), error=str(exc))
+                raise
+            entry.update(
+                ms=int((time.monotonic() - t0) * 1000),
+                status=status_code,
+                body_chars=len(text),
+                blocked=is_antibot_response(status_code, headers, text)[0],
+            )
+            trace["_final_url"] = meta.get("final_url")
+            return status_code, headers, text
+
+        def done(status_code: int, headers: Mapping[str, str], text: str, via: str):
+            trace["response"] = response_details(via, status_code, headers, text, trace.pop("_final_url", None))
+            return status_code, headers, text, via
+
         if use_js:
-            status_code, headers, text = await self._fetch_playwright(cfg)
-            return status_code, headers, text, "JS"
+            return done(*await attempt("JS", self._fetch_playwright), "JS")
 
         explicit = str(cfg.get("http_client") or "").strip().lower() in ("httpx", "node")
         client = self._plain_client(cfg)
         if client == "node":
             try:
-                status_code, headers, text = await self._fetch_node(cfg)
-                return status_code, headers, text, "node"
+                return done(*await attempt("node", self._fetch_node), "node")
             except Exception as exc:
                 if explicit:
                     raise
                 logger.warning("Node.js fetch of %s failed (%s); falling back to httpx", cfg.get("url"), exc)
-                status_code, headers, text = await self._fetch_httpx(cfg)
-                return status_code, headers, text, "httpx, after node failed"
+                return done(*await attempt("httpx", self._fetch_httpx), "httpx, after node failed")
 
-        status_code, headers, text = await self._fetch_httpx(cfg)
+        status_code, headers, text = await attempt("httpx", self._fetch_httpx)
         if is_antibot_response(status_code, headers, text)[0] and find_node_binary():
             logger.info("httpx fetch of %s was blocked by anti-bot protection; retrying with Node.js", cfg.get("url"))
+            first_url = trace.get("_final_url")
             try:
-                status_code, headers, text = await self._fetch_node(cfg)
-                return status_code, headers, text, "node, after httpx was blocked"
+                return done(*await attempt("node", self._fetch_node), "node, after httpx was blocked")
             except Exception as exc:  # keep the original blocked response
                 logger.warning("Node.js retry failed: %s", exc)
-        return status_code, headers, text, "httpx"
+                trace["_final_url"] = first_url
+        return done(status_code, headers, text, "httpx")
 
     @staticmethod
-    def _fetch_playwright_sync(cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+    def _fetch_playwright_sync(
+        cfg: Dict[str, Any], meta: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, Mapping[str, str], str]:
         """Render a JS/SSR webpage using sync Playwright in an isolated worker thread."""
         try:
             from playwright.sync_api import sync_playwright
@@ -535,23 +603,30 @@ class JobExecutor:
                 elif wait_ms > 0:
                     page.wait_for_timeout(min(wait_ms, 10000))
                 content = page.content()
+                if meta is not None:
+                    meta["final_url"] = page.url
                 status_code = response.status if response else 200
                 resp_headers = response.headers if response else {}
                 return status_code, resp_headers, content
             finally:
                 browser.close()
 
-    async def _fetch_playwright(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+    async def _fetch_playwright(
+        self, cfg: Dict[str, Any], meta: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, Mapping[str, str], str]:
         """Run Playwright Chromium bounded by a concurrency semaphore to prevent OOM."""
         async with self._browser_sem:
-            return await asyncio.to_thread(self._fetch_playwright_sync, cfg)
+            return await asyncio.to_thread(self._fetch_playwright_sync, cfg, meta)
 
     async def _run_http(self, job: Dict[str, Any]) -> ExecutionResult:
         cfg = job.get("config") or {}
         url = (cfg.get("url") or "").strip()
         use_js = bool(cfg.get("render_js", False))
+        method = (cfg.get("method") or "GET").upper()
+        match_mode = cfg.get("match_mode", "contains_all")
+        trace: Dict[str, Any] = {}
         try:
-            status_code, headers, raw_text, via = await self._fetch_for_job(cfg, use_js)
+            status_code, headers, raw_text, via = await self._fetch_for_job(cfg, use_js, trace)
 
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
@@ -567,13 +642,25 @@ class JobExecutor:
                     output_excerpt=raw_text[:1000],
                     error=block_reason,
                     target=url,
+                    details=trace,
+                )
+
+            if method == "HEAD" and match_mode != "status_code":
+                msg = (
+                    f"HTTP {status_code}: HEAD requests return headers only (no page content), so the"
+                    f" '{match_mode}' condition cannot be checked. Set HTTP Method to GET."
+                )
+                return ExecutionResult(
+                    status="error", matched=False, summary=f"[{via}] {msg}", error=msg, target=url, details=trace
                 )
 
             css_selector = (cfg.get("css_selector") or "").strip()
             ctype = str(headers.get("content-type", "")).lower()
+            selector_matches: Optional[int] = None
             if css_selector:
                 soup = BeautifulSoup(raw_text, "lxml")
                 selected = soup.select(css_selector)
+                selector_matches = len(selected)
                 extracted_text = "\n".join(el.get_text(" ", strip=True) for el in selected)
             elif use_js or "html" in ctype or "<html" in raw_text[:500].lower():
                 soup = BeautifulSoup(raw_text, "lxml")
@@ -584,11 +671,20 @@ class JobExecutor:
             matched, summary, content_hash = _evaluate_text_condition(
                 text=extracted_text,
                 status_code=status_code,
-                match_mode=cfg.get("match_mode", "contains_all"),
+                match_mode=match_mode,
                 match_value=cfg.get("match_value", ""),
                 case_sensitive=bool(cfg.get("case_sensitive", False)),
                 prev_hash=job.get("last_hash"),
             )
+            trace["evaluation"] = {
+                "match_mode": match_mode,
+                "match_value": cfg.get("match_value", ""),
+                "case_sensitive": bool(cfg.get("case_sensitive", False)),
+                "css_selector": css_selector,
+                "selector_matches": selector_matches,
+                "extracted_chars": len(extracted_text),
+                "matched": matched,
+            }
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,
@@ -596,6 +692,7 @@ class JobExecutor:
                 output_excerpt=extracted_text[:2000],
                 content_hash=content_hash,
                 target=url,
+                details=trace,
             )
         except Exception as exc:
             return ExecutionResult(
@@ -604,13 +701,15 @@ class JobExecutor:
                 summary=f"HTTP check failed: {exc}",
                 error=str(exc),
                 target=url,
+                details=trace,
             )
 
     async def _run_api(self, job: Dict[str, Any]) -> ExecutionResult:
         cfg = job.get("config") or {}
         url = (cfg.get("url") or "").strip()
+        trace: Dict[str, Any] = {}
         try:
-            status_code, headers, raw_text, via = await self._fetch_for_job(cfg)
+            status_code, headers, raw_text, via = await self._fetch_for_job(cfg, trace=trace)
             blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
             if blocked:
                 return ExecutionResult(
@@ -620,6 +719,7 @@ class JobExecutor:
                     output_excerpt=raw_text[:1000],
                     error=block_reason,
                     target=url,
+                    details=trace,
                 )
             data = json.loads(raw_text)
             extracted = extract_json_path(data, (cfg.get("json_path") or "").strip())
@@ -631,6 +731,13 @@ class JobExecutor:
                 case_sensitive=bool(cfg.get("case_sensitive", False)),
                 prev_hash=job.get("last_hash"),
             )
+            trace["evaluation"] = {
+                "json_path": (cfg.get("json_path") or "").strip(),
+                "match_mode": cfg.get("match_mode", "truthy"),
+                "match_value": str(cfg.get("match_value", "")),
+                "extracted": json.dumps(extracted, default=str)[:BODY_EXCERPT_CHARS],
+                "matched": matched,
+            }
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,
@@ -638,6 +745,7 @@ class JobExecutor:
                 output_excerpt=json.dumps(extracted, indent=2, default=str)[:2000],
                 content_hash=content_hash,
                 target=url,
+                details=trace,
             )
         except Exception as exc:
             return ExecutionResult(
@@ -646,6 +754,7 @@ class JobExecutor:
                 summary=f"API check failed: {exc}",
                 error=str(exc),
                 target=url,
+                details=trace,
             )
 
     async def _run_command(self, job: Dict[str, Any]) -> ExecutionResult:
@@ -709,6 +818,7 @@ class JobExecutor:
                     summary=f"Code timed out after {int(timeout)}s",
                     error=f"Timeout after {int(timeout)}s",
                     target=target_label,
+                    details={"command": {"timeout_seconds": timeout, "timed_out": True}},
                 )
 
             stdout = stdout_b.decode("utf-8", errors="replace").strip()
@@ -716,6 +826,14 @@ class JobExecutor:
             combined = stdout if not stderr else f"{stdout}\n[stderr] {stderr}".strip()
             content_hash = hashlib.sha256(stdout.encode("utf-8")).hexdigest()[:16]
             rc = proc.returncode or 0
+            cmd_details = {
+                "command": {
+                    "exit_code": rc,
+                    "match_mode": (cfg.get("match_mode") or "exit_zero").lower(),
+                    "stdout": stdout[:8000],
+                    "stderr": stderr[:8000],
+                }
+            }
 
             # Support structured JSON contract from any Python/Bash script
             parsed_json = _parse_script_json_output(stdout) if rc == 0 else None
@@ -731,6 +849,7 @@ class JobExecutor:
                     target=str(parsed_json.get("target") or target_label),
                     custom_title=parsed_json.get("title"),
                     custom_message=parsed_json.get("message"),
+                    details=cmd_details,
                 )
 
             mode = (cfg.get("match_mode") or "exit_zero").lower()
@@ -760,6 +879,7 @@ class JobExecutor:
                 error=stderr[:1000] if rc != 0 else "",
                 content_hash=content_hash,
                 target=target_label,
+                details=cmd_details,
             )
         except Exception as exc:
             return ExecutionResult(status="error", matched=False, summary=f"Code execution failed: {exc}", error=str(exc))

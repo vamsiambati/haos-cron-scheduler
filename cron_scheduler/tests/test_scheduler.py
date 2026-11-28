@@ -482,6 +482,76 @@ class SchedulerIntegrationTests(unittest.TestCase):
             self.assertEqual(result.status, "error")
             self.assertIn("boom", result.summary)
 
+    def test_runs_record_request_response_details(self) -> None:
+        job = self.client.post("/api/jobs", json={
+            "name": "Details check", "cron_expr": "*/15 * * * *", "job_type": "http",
+            "publish_ha_entity": False, "fire_ha_event": False,
+            "config": {"url": f"{self.base_url}/page", "http_client": "httpx", "match_mode": "contains_all",
+                       "match_value": "Coming Soon", "headers": {"Authorization": "Bearer SECRET", "X-Trace": "1"}},
+        }).json()
+        run = self.client.post(f"/api/jobs/{job['id']}/run").json()
+        self.assertEqual(run["status"], "matched", run["summary"])
+
+        stored = self.client.get(f"/api/jobs/{job['id']}/runs").json()[0]
+        details = stored["details"]
+        self.assertEqual(details["request"]["method"], "GET")
+        self.assertEqual(details["request"]["headers"]["Authorization"], "***")  # never stored in clear
+        self.assertEqual(details["request"]["headers"]["X-Trace"], "1")
+        self.assertEqual([a["fetcher"] for a in details["attempts"]], ["httpx"])
+        self.assertEqual(details["attempts"][0]["status"], 200)
+        self.assertEqual(details["response"]["status"], 200)
+        self.assertEqual(details["response"]["final_url"], f"{self.base_url}/page")
+        self.assertIn("text/html", details["response"]["content_type"])
+        self.assertIn("Coming Soon", details["response"]["body_excerpt"])
+        self.assertTrue(details["evaluation"]["matched"])
+        self.assertNotIn("SECRET", json.dumps(stored))
+
+    def test_head_request_with_keyword_condition_explains_instead_of_silent_miss(self) -> None:
+        executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
+        cfg = {"url": f"{self.base_url}/page", "method": "HEAD", "http_client": "httpx",
+               "match_mode": "contains_all", "match_value": "DOLBY CINEMA"}
+        result = asyncio.run(executor._run_http({"config": cfg}))
+        self.assertEqual(result.status, "error")
+        self.assertIn("Set HTTP Method to GET", result.summary)
+        result = asyncio.run(executor._run_http({"config": {**cfg, "match_mode": "status_code", "match_value": "200"}}))
+        self.assertNotEqual(result.status, "error", result.summary)
+
+    def test_command_runs_record_exit_code_and_streams(self) -> None:
+        job = self.client.post("/api/jobs", json={
+            "name": "Cmd details", "cron_expr": "*/15 * * * *", "job_type": "command",
+            "publish_ha_entity": False, "fire_ha_event": False,
+            "config": {"runtime": "python", "script": "import sys\nprint('out-line')\nprint('err-line', file=sys.stderr)",
+                       "match_mode": "exit_zero"},
+        }).json()
+        self.client.post(f"/api/jobs/{job['id']}/run")
+        details = self.client.get(f"/api/jobs/{job['id']}/runs").json()[0]["details"]
+        self.assertEqual(details["command"]["exit_code"], 0)
+        self.assertIn("out-line", details["command"]["stdout"])
+        self.assertIn("err-line", details["command"]["stderr"])
+
+    def test_existing_database_gains_run_details_column(self) -> None:
+        import sqlite3
+
+        from app.db import SchedulerDB
+
+        legacy = os.path.join(self.tmpdir.name, "legacy.db")
+        conn = sqlite3.connect(legacy)
+        conn.executescript("""
+            CREATE TABLE job_runs (
+                id TEXT PRIMARY KEY, job_id TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL, status TEXT NOT NULL, matched INTEGER NOT NULL DEFAULT 0,
+                notified INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
+                output_excerpt TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '');
+            INSERT INTO job_runs (id, job_id, started_at, finished_at, duration_ms, status)
+                VALUES ('r1', 'j1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00', 5, 'ok');
+        """)
+        conn.commit()
+        conn.close()
+        db = SchedulerDB(legacy)
+        runs = db.list_runs()
+        self.assertEqual(runs[0]["id"], "r1")
+        self.assertEqual(runs[0]["details"], {})
+
     def test_default_http_client_prefers_node(self) -> None:
         with patch("app.scheduler_engine.find_node_binary", return_value="/fake/node"):
             self.assertEqual(JobExecutor._plain_client({}), "node")
