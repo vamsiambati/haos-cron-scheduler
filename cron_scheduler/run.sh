@@ -39,6 +39,7 @@ echo "[scheduler] Starting Cron Scheduler & Notifier (TZ=$TZ, log_level=$SCHEDUL
 exec uvicorn app.main:app \
     --host 0.0.0.0 \
     --port 8099 \
+    --loop asyncio \
     --proxy-headers \
     --forwarded-allow-ips="*" \
     --log-level "$SCHEDULER_LOG_LEVEL"

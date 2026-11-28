@@ -381,7 +381,19 @@ class JobExecutor:
         async with async_playwright() as p:
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
-                "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                "args": [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+                "env": {
+                    **os.environ,
+                    "HOME": "/tmp",
+                    "XDG_CONFIG_HOME": "/tmp/.chromium-config",
+                    "XDG_CACHE_HOME": "/tmp/.chromium-cache",
+                    "DBUS_SESSION_BUS_ADDRESS": "/dev/null",
+                },
             }
             if exec_path:
                 launch_kwargs["executable_path"] = exec_path
