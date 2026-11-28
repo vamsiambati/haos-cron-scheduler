@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -362,14 +363,27 @@ class JobExecutor:
         timeout_ms = int(float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25")) * 1000)
         wait_selector = (cfg.get("wait_for_selector") or "").strip()
         wait_ms = int(cfg.get("wait_ms") or 1500)
-        exec_path = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or None
+        exec_path = next(
+            (
+                p
+                for p in (
+                    os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"),
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                    shutil.which("chromium"),
+                    shutil.which("chromium-browser"),
+                )
+                if p and os.path.exists(p)
+            ),
+            None,
+        )
 
         async with async_playwright() as p:
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
-                "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+                "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
             }
-            if exec_path and os.path.exists(exec_path):
+            if exec_path:
                 launch_kwargs["executable_path"] = exec_path
             browser = await p.chromium.launch(**launch_kwargs)
             try:
