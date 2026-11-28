@@ -53,6 +53,48 @@ def render_nested_templates(obj: Any, context: Dict[str, Any]) -> Any:
     return obj
 
 
+def _json_escape_context(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a context whose values are safe inside JSON templates (booleans unquoted, strings escaped)."""
+    escaped: Dict[str, Any] = {}
+    for k, v in context.items():
+        if isinstance(v, bool):
+            escaped[k] = "true" if v else "false"
+        elif v is None:
+            escaped[k] = "null"
+        elif isinstance(v, (int, float)):
+            escaped[k] = v
+        else:
+            escaped[k] = json.dumps(str(v))[1:-1]
+    return escaped
+
+
+def _render_webhook_body(raw_body: Any, full_ctx: Dict[str, Any], default_payload: Dict[str, Any]) -> Tuple[str, Any]:
+    """Render a webhook body as ('json', obj) or ('text', str)."""
+    if raw_body is None or (isinstance(raw_body, str) and not raw_body.strip()):
+        return "json", default_payload
+    if isinstance(raw_body, (dict, list)):
+        return "json", render_nested_templates(raw_body, full_ctx)
+
+    raw_str = str(raw_body)
+    try:
+        parsed = json.loads(raw_str)
+        if isinstance(parsed, (dict, list)):
+            return "json", render_nested_templates(parsed, full_ctx)
+    except json.JSONDecodeError:
+        pass
+
+    json_candidate = render_template(raw_str, _json_escape_context(full_ctx))
+    if json_candidate.lstrip().startswith(("{", "[")):
+        try:
+            parsed_candidate = json.loads(json_candidate)
+            if isinstance(parsed_candidate, (dict, list)):
+                return "json", parsed_candidate
+        except json.JSONDecodeError:
+            pass
+
+    return "text", render_template(raw_str, full_ctx)
+
+
 def get_supervisor_settings() -> Tuple[str, str]:
     base_url = os.environ.get("HA_SUPERVISOR_URL", "http://supervisor").rstrip("/")
     token = os.environ.get("SUPERVISOR_TOKEN", "").strip()
@@ -334,22 +376,45 @@ class NotificationDispatcher:
         if not url:
             return False, "Webhook URL is required"
         method = (cfg.get("method") or "POST").upper()
-        headers = {"Content-Type": "application/json"}
-        if isinstance(cfg.get("headers"), dict):
-            headers.update({str(k): str(v) for k, v in cfg["headers"].items()})
-        payload = {
-            "title": title,
-            "message": message,
-            "job_id": context.get("job_id"),
-            "job_name": context.get("job_name"),
-            "status": context.get("status"),
-            "matched": context.get("matched"),
-            "target": context.get("target"),
-            "summary": context.get("summary"),
-            "timestamp": context.get("timestamp"),
-        }
+        full_ctx = {**context, "title": title, "message": message}
+
+        raw_headers = cfg.get("headers")
+        if isinstance(raw_headers, str) and raw_headers.strip():
+            try:
+                raw_headers = json.loads(raw_headers)
+            except json.JSONDecodeError:
+                return False, "Webhook headers must be valid JSON"
+        if raw_headers not in (None, "") and not isinstance(raw_headers, dict):
+            return False, "Webhook headers must be a JSON object"
+
+        headers: Dict[str, str] = {}
+        if isinstance(raw_headers, dict):
+            rendered_headers = render_nested_templates(raw_headers, full_ctx)
+            headers.update({str(k): str(v) for k, v in rendered_headers.items()})
+
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.request(method, url, headers=headers, json=payload)
+            if method == "POST":
+                default_payload = {
+                    "title": title,
+                    "message": message,
+                    "job_id": context.get("job_id"),
+                    "job_name": context.get("job_name"),
+                    "status": context.get("status"),
+                    "matched": context.get("matched"),
+                    "target": context.get("target"),
+                    "summary": context.get("summary"),
+                    "timestamp": context.get("timestamp"),
+                }
+                kind, rendered_body = _render_webhook_body(cfg.get("body"), full_ctx, default_payload)
+                has_content_type = any(k.lower() == "content-type" for k in headers)
+                if not has_content_type:
+                    headers["Content-Type"] = "application/json" if kind == "json" else "text/plain; charset=utf-8"
+                if kind == "json":
+                    resp = await client.request(method, url, headers=headers, json=rendered_body)
+                else:
+                    resp = await client.request(method, url, headers=headers, content=rendered_body.encode("utf-8"))
+            else:
+                resp = await client.request(method, url, headers=headers)
             if resp.status_code >= 400:
                 return False, f"Webhook {resp.status_code}: {resp.text[:300]}"
         return True, f"Webhook {resp.status_code}"

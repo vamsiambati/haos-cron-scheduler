@@ -212,7 +212,15 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
             ch,
             title="Cron Scheduler Test Notification",
             message="Your notification channel is configured and working.",
-            context={"job_id": "test", "job_name": "Channel Test", "status": "ok", "target": ""},
+            context={
+                "job_id": "test",
+                "job_name": "Channel Test",
+                "job_slug": "channel_test",
+                "status": "ok",
+                "matched": True,
+                "summary": "Your notification channel is configured and working.",
+                "target": "",
+            },
         )
         return {"ok": ok, "detail": detail}
 

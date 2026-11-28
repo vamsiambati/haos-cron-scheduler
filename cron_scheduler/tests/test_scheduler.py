@@ -888,5 +888,187 @@ class HAEntityCleanupTests(unittest.TestCase):
         self.assertEqual(MockServerState.deleted_ha_states, expected_paths)
 
 
+class WebhookCustomizationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.captured: List[Dict[str, Any]] = []
+        outer = self
+
+        class _HookHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _record(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
+                outer.captured.append({
+                    "method": method,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "raw": raw,
+                })
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._record("GET")
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._record("POST")
+
+        self.server = HTTPServer(("127.0.0.1", 0), _HookHandler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/hook"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_webhook_renders_headers_json_and_text_bodies(self) -> None:
+        from app.notifiers import NotificationDispatcher
+
+        dispatcher = NotificationDispatcher()
+        ctx = {
+            "job_id": "j1",
+            "job_name": "Doomsday",
+            "job_slug": "doomsday",
+            "status": "matched",
+            "matched": True,
+            "summary": "Line 1\nLine \"2\"",
+            "target": "https://example.com/book",
+            "timestamp": "2026-11-29T00:00:00Z",
+        }
+
+        # Valid JSON body with {{...}} inside strings and headers
+        ok, detail = asyncio.run(dispatcher.send_to_channel(
+            {
+                "channel_type": "webhook",
+                "config": {
+                    "url": self.url,
+                    "headers": {"Authorization": "Bearer tok", "X-Job": "{{job_slug}}", "X-Title": "{{title}}"},
+                    "body": '{"movie": "{{job_name}}", "notes": "{{summary}}", "link": "{{target}}"}',
+                },
+            },
+            title="Tickets Opened",
+            message="Body msg",
+            context=ctx,
+        ))
+        self.assertTrue(ok, detail)
+        req1 = self.captured[-1]
+        self.assertEqual(req1["headers"]["authorization"], "Bearer tok")
+        self.assertEqual(req1["headers"]["x-job"], "doomsday")
+        self.assertEqual(req1["headers"]["x-title"], "Tickets Opened")
+        self.assertIn("application/json", req1["headers"]["content-type"])
+        self.assertEqual(
+            json.loads(req1["raw"]),
+            {"movie": "Doomsday", "notes": 'Line 1\nLine "2"', "link": "https://example.com/book"},
+        )
+
+        # JSON template with unquoted {{matched}} boolean and {{#if}} conditional
+        ok, detail = asyncio.run(dispatcher.send_to_channel(
+            {
+                "channel_type": "webhook",
+                "config": {
+                    "url": self.url,
+                    "body": '{"open": {{matched}}, "label": "{{#if matched}}OPEN{{else}}WAIT{{/if}}", "summary": "{{summary}}"}',
+                },
+            },
+            title="T",
+            message="M",
+            context=ctx,
+        ))
+        self.assertTrue(ok, detail)
+        self.assertEqual(
+            json.loads(self.captured[-1]["raw"]),
+            {"open": True, "label": "OPEN", "summary": 'Line 1\nLine "2"'},
+        )
+
+        # Plain text body
+        ok, detail = asyncio.run(dispatcher.send_to_channel(
+            {
+                "channel_type": "webhook",
+                "config": {"url": self.url, "body": "{{title}}: {{summary}}"},
+            },
+            title="Alert",
+            message="M",
+            context=ctx,
+        ))
+        self.assertTrue(ok, detail)
+        self.assertIn("text/plain", self.captured[-1]["headers"]["content-type"])
+        self.assertEqual(self.captured[-1]["raw"], 'Alert: Line 1\nLine "2"')
+
+        # GET webhook sends rendered headers and no body
+        ok, detail = asyncio.run(dispatcher.send_to_channel(
+            {
+                "channel_type": "webhook",
+                "config": {
+                    "url": self.url,
+                    "method": "GET",
+                    "headers": {"X-Job": "{{job_slug}}"},
+                    "body": '{"ignored": true}',
+                },
+            },
+            title="Alert",
+            message="M",
+            context=ctx,
+        ))
+        self.assertTrue(ok, detail)
+        get_req = self.captured[-1]
+        self.assertEqual(get_req["method"], "GET")
+        self.assertEqual(get_req["headers"]["x-job"], "doomsday")
+        self.assertEqual(get_req["raw"], "")
+        self.assertNotIn("content-type", get_req["headers"])
+
+    def test_job_webhook_override_merges_headers_and_overrides_body(self) -> None:
+        from app.db import SchedulerDB
+        from app.models import ChannelPayload, JobPayload
+        from app.notifiers import NotificationDispatcher
+        from app.scheduler_engine import ExecutionResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SchedulerDB(os.path.join(tmpdir, "wh.db"))
+            ch = db.create_channel(ChannelPayload(
+                name="My Hook",
+                channel_type="webhook",
+                is_default=False,
+                config={
+                    "url": self.url,
+                    "headers": {"Authorization": "Bearer base", "X-Base": "1"},
+                    "body": '{"default": "{{summary}}"}',
+                },
+            ))
+            job = db.create_job(JobPayload(
+                name="Movie Watch",
+                job_type="reminder",
+                cron_expr="0 9 * * *",
+                channel_ids=[ch["id"]],
+                config={
+                    "reminder_message": "hi",
+                    "webhook_overrides": {
+                        ch["id"]: {
+                            "headers": {"X-Job": "{{job_slug}}", "X-Base": "2"},
+                            "body": '{"custom": "{{job_name}}", "open": {{matched}}}',
+                        }
+                    },
+                },
+            ))
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            executor = JobExecutor(db, NotificationDispatcher())
+            sent = asyncio.run(executor._dispatch_notifications(
+                job,
+                ExecutionResult(status="matched", matched=True, summary="Found", target="https://bms"),
+                "2026-11-29T00:00:00Z",
+            ))
+            self.assertTrue(sent)
+            req = self.captured[-1]
+            self.assertEqual(req["headers"]["authorization"], "Bearer base")
+            self.assertEqual(req["headers"]["x-base"], "2")
+            self.assertEqual(req["headers"]["x-job"], "movie_watch")
+            self.assertEqual(json.loads(req["raw"]), {"custom": "Movie Watch", "open": True})
+
+
 if __name__ == "__main__":
     unittest.main()

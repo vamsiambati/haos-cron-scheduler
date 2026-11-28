@@ -1129,9 +1129,22 @@ class JobExecutor:
         title = result.custom_title or render_template(job.get("message_title") or "Cron Alert: {{job_name}}", context)
         message = result.custom_message or render_template(job.get("message_template") or "{{summary}}", context)
 
+        overrides = (job.get("config") or {}).get("webhook_overrides") or {}
         any_sent = False
         for ch in targets:
-            ok, detail = await self.dispatcher.send_to_channel(ch, title, message, context)
+            effective_ch = ch
+            if ch.get("channel_type") == "webhook" and isinstance(overrides, dict):
+                ov = overrides.get(ch["id"])
+                if isinstance(ov, dict):
+                    merged_cfg = dict(ch.get("config") or {})
+                    base_headers = merged_cfg.get("headers") if isinstance(merged_cfg.get("headers"), dict) else {}
+                    ov_headers = ov.get("headers") if isinstance(ov.get("headers"), dict) else {}
+                    if base_headers or ov_headers:
+                        merged_cfg["headers"] = {**base_headers, **ov_headers}
+                    if ov.get("body") not in (None, ""):
+                        merged_cfg["body"] = ov["body"]
+                    effective_ch = {**ch, "config": merged_cfg}
+            ok, detail = await self.dispatcher.send_to_channel(effective_ch, title, message, context)
             if ok:
                 any_sent = True
             else:

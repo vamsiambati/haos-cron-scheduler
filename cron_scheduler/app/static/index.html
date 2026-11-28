@@ -402,6 +402,7 @@
             <span class="label-text">Channels <span class="hint">(leave unchecked to use all enabled default channels)</span></span>
             <div id="job-channels-list" class="checkbox-grid"></div>
           </div>
+          <div id="job-webhook-overrides" class="field span-2" hidden></div>
           <div class="field span-2">
             <label for="job-msg-title">Notification Title <span class="hint">(supports {{job_name}}, {{#if matched}}...{{else}}...{{/if}})</span></label>
             <input type="text" id="job-msg-title" value="Cron Alert: {{job_name}}">
@@ -443,7 +444,7 @@ Checked at: {{timestamp}}</textarea>
             <option value="ha_persistent">Home Assistant Persistent Notification</option>
             <option value="ha_service">Home Assistant Service Call (any script/light/tts)</option>
             <option value="ha_event">Home Assistant Custom Event</option>
-            <option value="webhook">Webhook (JSON POST)</option>
+            <option value="webhook">Webhook (HTTP GET / POST)</option>
             <option value="ntfy">ntfy.sh / Self-hosted ntfy</option>
             <option value="discord">Discord Webhook</option>
             <option value="slack">Slack Webhook</option>

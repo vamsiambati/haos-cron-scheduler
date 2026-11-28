@@ -750,10 +750,68 @@ function updateJobTypeFields(jobType, selectedMode = null) {
   }
 }
 
-function populateJobChannelsCheckboxes(selectedIds = []) {
+function collectWebhookOverrideDrafts() {
+  const drafts = {};
+  document.querySelectorAll("#job-webhook-overrides [data-webhook-override-id]").forEach((card) => {
+    const chId = card.dataset.webhookOverrideId;
+    const rawHeaders = card.querySelector("[data-webhook-headers]")?.value ?? "";
+    const rawBody = card.querySelector("[data-webhook-body]")?.value ?? "";
+    drafts[chId] = { rawHeaders, rawBody };
+  });
+  return drafts;
+}
+
+function renderJobWebhookOverrides(savedOverrides = null) {
+  const wrap = document.getElementById("job-webhook-overrides");
+  const drafts = savedOverrides ? {} : collectWebhookOverrideDrafts();
+  const checkedWebhooks = [...document.querySelectorAll('#job-channels-list input[name="job_channel_id"]:checked')]
+    .map((el) => state.channels.find((c) => c.id === el.value))
+    .filter((ch) => ch && ch.channel_type === "webhook");
+
+  if (!checkedWebhooks.length) {
+    wrap.hidden = true;
+    wrap.innerHTML = "";
+    return;
+  }
+
+  wrap.hidden = false;
+  wrap.innerHTML = checkedWebhooks.map((ch) => {
+    const method = (ch.config?.method || "POST").toUpperCase();
+    const isPost = method === "POST";
+    const ov = savedOverrides?.[ch.id];
+    const draft = drafts[ch.id];
+    const headersVal = draft
+      ? draft.rawHeaders
+      : (ov?.headers && Object.keys(ov.headers).length ? JSON.stringify(ov.headers, null, 2) : "");
+    const bodyVal = draft
+      ? draft.rawBody
+      : (ov?.body === undefined || ov?.body === null
+        ? ""
+        : (typeof ov.body === "string" ? ov.body : JSON.stringify(ov.body, null, 2)));
+    return `
+      <fieldset class="sub-fieldset" data-webhook-override-id="${ch.id}">
+        <legend>Webhook Headers${isPost ? " &amp; Body" : ""}: ${escapeHtml(ch.name)} (${escapeHtml(method)})</legend>
+        <div class="form-grid">
+          <div class="field span-2">
+            <label>Headers (JSON) <span class="hint">(optional; merges with channel defaults, supports {{...}})</span></label>
+            <textarea class="mono code-area" data-webhook-headers rows="2" placeholder='{"Authorization": "Bearer ...", "X-Job": "{{job_slug}}"}'>${escapeHtml(headersVal)}</textarea>
+          </div>
+          ${isPost ? `
+          <div class="field span-2">
+            <label>Body (JSON or Text) <span class="hint">(optional; supports {{title}}, {{message}}, {{summary}}, {{matched}}, {{target}}, {{job_name}}, {{timestamp}}, {{#if matched}}...{{/if}})</span></label>
+            <textarea class="mono code-area" data-webhook-body rows="4" placeholder='{"title": "{{title}}", "message": "{{message}}", "matched": {{matched}}, "url": "{{target}}"}'>${escapeHtml(bodyVal)}</textarea>
+          </div>` : `<div class="field span-2"><span class="hint">GET webhooks do not send a request body.</span></div>`}
+        </div>
+      </fieldset>
+    `;
+  }).join("");
+}
+
+function populateJobChannelsCheckboxes(selectedIds = [], webhookOverrides = {}) {
   const wrap = document.getElementById("job-channels-list");
   if (!state.channels.length) {
     wrap.innerHTML = `<span class="muted">No channels configured.</span>`;
+    renderJobWebhookOverrides({});
     return;
   }
   const selected = new Set(selectedIds);
@@ -763,6 +821,7 @@ function populateJobChannelsCheckboxes(selectedIds = []) {
       ${escapeHtml(ch.name)} (${escapeHtml(ch.channel_type)})
     </label>
   `).join("");
+  renderJobWebhookOverrides(webhookOverrides);
 }
 
 function openJobDialog(job = null) {
@@ -817,7 +876,7 @@ function openJobDialog(job = null) {
   document.getElementById("job-cmd-value").value = cfg.match_value || "";
   document.getElementById("job-reminder-msg").value = cfg.reminder_message || "";
 
-  populateJobChannelsCheckboxes(job?.channel_ids || []);
+  populateJobChannelsCheckboxes(job?.channel_ids || [], cfg.webhook_overrides || {});
   dialog.showModal();
   syncUrlField();
   CodeEditor.refresh({ resetExpand: true });
@@ -856,11 +915,42 @@ function renderChannelDynamicFields(type, cfg = {}) {
         <label for="ch-ha-event-name">Home Assistant Event Name *</label>
         <input type="text" id="ch-ha-event-name" required value="${escapeHtml(cfg.event_name || "cron_scheduler_triggered")}" placeholder="cron_scheduler_triggered">
       </div>`;
-  } else if (type === "webhook" || type === "ntfy") {
+  } else if (type === "webhook") {
+    const method = (cfg.method || "POST").toUpperCase() === "GET" ? "GET" : "POST";
+    const rawHeaders = cfg.headers && Object.keys(cfg.headers).length ? JSON.stringify(cfg.headers, null, 2) : "";
+    const rawBody = cfg.body === undefined || cfg.body === null
+      ? ""
+      : (typeof cfg.body === "string" ? cfg.body : JSON.stringify(cfg.body, null, 2));
+    wrap.innerHTML = `
+      <div class="form-grid">
+        <div class="field">
+          <label for="ch-url">Webhook URL *</label>
+          <input type="url" id="ch-url" required value="${escapeHtml(cfg.url || "")}" placeholder="https://example.com/webhook">
+        </div>
+        <div class="field">
+          <label for="ch-webhook-method">HTTP Method</label>
+          <select id="ch-webhook-method">
+            <option value="POST" ${method === "POST" ? "selected" : ""}>POST</option>
+            <option value="GET" ${method === "GET" ? "selected" : ""}>GET</option>
+          </select>
+        </div>
+        <div class="field span-2">
+          <label for="ch-webhook-headers">Headers (JSON) <span class="hint">(optional; supports {{job_name}}, {{title}}, {{summary}}, etc.)</span></label>
+          <textarea id="ch-webhook-headers" class="mono code-area" rows="2" placeholder='{"Authorization": "Bearer ...", "X-Job": "{{job_slug}}"}'>${escapeHtml(rawHeaders)}</textarea>
+        </div>
+        <div class="field span-2" id="ch-webhook-body-wrap" ${method === "POST" ? "" : "hidden"}>
+          <label for="ch-webhook-body">Body (JSON or Text) <span class="hint">(POST only; leave blank for default JSON payload; supports {{title}}, {{message}}, {{summary}}, {{matched}}, {{target}}, {{#if matched}}...{{/if}})</span></label>
+          <textarea id="ch-webhook-body" class="mono code-area" rows="4" placeholder='{"title": "{{title}}", "message": "{{message}}", "matched": {{matched}}, "url": "{{target}}"}'>${escapeHtml(rawBody)}</textarea>
+        </div>
+      </div>`;
+    document.getElementById("ch-webhook-method").addEventListener("change", (ev) => {
+      document.getElementById("ch-webhook-body-wrap").hidden = ev.target.value !== "POST";
+    });
+  } else if (type === "ntfy") {
     wrap.innerHTML = `
       <div class="field">
-        <label for="ch-url">${type === "ntfy" ? "ntfy Topic URL *" : "Webhook URL *"}</label>
-        <input type="url" id="ch-url" required value="${escapeHtml(cfg.url || "")}" placeholder="${type === "ntfy" ? "https://ntfy.sh/my-home-alerts" : "https://example.com/webhook"}">
+        <label for="ch-url">ntfy Topic URL *</label>
+        <input type="url" id="ch-url" required value="${escapeHtml(cfg.url || "")}" placeholder="https://ntfy.sh/my-home-alerts">
       </div>`;
   } else if (type === "discord" || type === "slack") {
     wrap.innerHTML = `
@@ -960,6 +1050,12 @@ document.getElementById("job-render-js").addEventListener("change", (e) => {
 
 document.getElementById("channel-type").addEventListener("change", (e) => {
   renderChannelDynamicFields(e.target.value, {});
+});
+
+document.getElementById("job-channels-list").addEventListener("change", (e) => {
+  if (e.target.matches('input[name="job_channel_id"]')) {
+    renderJobWebhookOverrides();
+  }
 });
 
 document.querySelectorAll(".chip[data-cron]").forEach((chip) => {
@@ -1080,6 +1176,35 @@ document.getElementById("job-form").addEventListener("submit", async (e) => {
     };
   }
 
+  const webhookOverrides = {};
+  for (const card of document.querySelectorAll("#job-webhook-overrides [data-webhook-override-id]")) {
+    const chId = card.dataset.webhookOverrideId;
+    const rawHeaders = card.querySelector("[data-webhook-headers]")?.value.trim() || "";
+    const rawBody = card.querySelector("[data-webhook-body]")?.value.trim() || "";
+    let parsedHeaders;
+    if (rawHeaders) {
+      try {
+        parsedHeaders = JSON.parse(rawHeaders);
+      } catch {
+        showToast("Webhook headers must be valid JSON.", "err");
+        return;
+      }
+      if (!parsedHeaders || typeof parsedHeaders !== "object" || Array.isArray(parsedHeaders)) {
+        showToast("Webhook headers must be a JSON object.", "err");
+        return;
+      }
+    }
+    if (parsedHeaders || rawBody) {
+      webhookOverrides[chId] = {
+        ...(parsedHeaders ? { headers: parsedHeaders } : {}),
+        ...(rawBody ? { body: rawBody } : {}),
+      };
+    }
+  }
+  if (Object.keys(webhookOverrides).length) {
+    config.webhook_overrides = webhookOverrides;
+  }
+
   const channelIds = [...form.querySelectorAll('input[name="job_channel_id"]:checked')].map((el) => el.value);
   const payload = {
     name: document.getElementById("job-name").value.trim(),
@@ -1132,7 +1257,25 @@ document.getElementById("channel-form").addEventListener("submit", async (e) => 
       catch { showToast("Service data must be valid JSON.", "err"); return; }
     }
   } else if (type === "ha_event") config.event_name = document.getElementById("ch-ha-event-name").value.trim();
-  else if (type === "webhook" || type === "ntfy") config.url = document.getElementById("ch-url").value.trim();
+  else if (type === "webhook") {
+    config.url = document.getElementById("ch-url").value.trim();
+    config.method = document.getElementById("ch-webhook-method").value === "GET" ? "GET" : "POST";
+    const rawHeaders = document.getElementById("ch-webhook-headers").value.trim();
+    if (rawHeaders) {
+      let parsedHeaders;
+      try { parsedHeaders = JSON.parse(rawHeaders); }
+      catch { showToast("Webhook headers must be valid JSON.", "err"); return; }
+      if (!parsedHeaders || typeof parsedHeaders !== "object" || Array.isArray(parsedHeaders)) {
+        showToast("Webhook headers must be a JSON object.", "err");
+        return;
+      }
+      config.headers = parsedHeaders;
+    }
+    if (config.method === "POST") {
+      const rawBody = document.getElementById("ch-webhook-body").value.trim();
+      if (rawBody) config.body = rawBody;
+    }
+  } else if (type === "ntfy") config.url = document.getElementById("ch-url").value.trim();
   else if (type === "discord" || type === "slack") config.webhook_url = document.getElementById("ch-webhook-url").value.trim();
   else if (type === "telegram") {
     config.bot_token = document.getElementById("ch-tg-token").value.trim();
