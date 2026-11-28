@@ -73,6 +73,7 @@ class JobOut(JobPayload):
     last_summary: Optional[str] = None
     last_notified_at: Optional[str] = None
     last_matched: Optional[bool] = None
+    is_running: bool = False
 
 
 class ChannelPayload(BaseModel):

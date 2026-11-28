@@ -28,6 +28,8 @@ const state = {
   channels: [],
   runs: [],
   templates: [],
+  runningJobIds: new Set(),
+  pollTimer: null,
 };
 
 const ErrorSync = (() => {
@@ -221,6 +223,17 @@ function renderJobs() {
       ? "HTTP + JS"
       : (job.job_type === "command" ? `CODE (${(cfg.runtime || "shell").toUpperCase()})` : job.job_type.toUpperCase());
 
+    const running = Boolean(job.is_running || state.runningJobIds.has(job.id));
+    const statusHtml = running
+      ? `<span class="pill pill-running"><span class="spinner" aria-hidden="true"></span> Running…</span>`
+      : statusPill(job.last_status);
+    const statusSub = running
+      ? "Executing check now…"
+      : escapeHtml(job.last_summary || "Not run yet");
+    const runBtnHtml = running
+      ? `<button type="button" class="btn btn-sm btn-primary" data-action="run-job" data-id="${job.id}" disabled aria-busy="true"><span class="spinner" aria-hidden="true"></span> Running…</button>`
+      : `<button type="button" class="btn btn-sm btn-primary" data-action="run-job" data-id="${job.id}">Run</button>`;
+
     return `
       <tr>
         <th scope="row">
@@ -237,8 +250,8 @@ function renderJobs() {
           <span class="cell-sub">${escapeHtml(job.timezone)} &bull; Next: ${escapeHtml(fmtDate(job.next_run_at))}</span>
         </td>
         <td>
-          ${statusPill(job.last_status)}
-          <span class="cell-sub">${escapeHtml(job.last_summary || "Not run yet")}</span>
+          ${statusHtml}
+          <span class="cell-sub">${statusSub}</span>
         </td>
         <td>
           <button type="button" class="btn btn-sm ${job.enabled ? "btn-secondary" : "btn-ghost"}" data-action="toggle-job" data-id="${job.id}">
@@ -247,7 +260,7 @@ function renderJobs() {
         </td>
         <td>
           <div class="action-row">
-            <button type="button" class="btn btn-sm btn-primary" data-action="run-job" data-id="${job.id}">Run</button>
+            ${runBtnHtml}
             <button type="button" class="btn btn-sm btn-secondary" data-action="history-job" data-id="${job.id}">Logs / Triggers</button>
             <button type="button" class="btn btn-sm btn-secondary" data-action="edit-job" data-id="${job.id}">Edit</button>
             <button type="button" class="btn btn-sm btn-danger" data-action="delete-job" data-id="${job.id}">Delete</button>
@@ -493,6 +506,19 @@ function openChannelDialog(ch = null) {
   dialog.showModal();
 }
 
+function scheduleAutoRefresh() {
+  clearTimeout(state.pollTimer);
+  const anyRunning = state.runningJobIds.size > 0 || state.jobs.some((j) => j.is_running);
+  const delayMs = anyRunning ? 2500 : 15000;
+  state.pollTimer = setTimeout(() => {
+    if (!document.hidden && !document.querySelector("dialog[open]")) {
+      refreshAll().catch(() => {});
+    } else {
+      scheduleAutoRefresh();
+    }
+  }, delayMs);
+}
+
 async function refreshAll() {
   const [health, jobs, channels, runs] = await Promise.all([
     apiFetch("health"),
@@ -508,6 +534,7 @@ async function refreshAll() {
   renderJobs();
   renderChannels();
   renderRuns();
+  scheduleAutoRefresh();
 }
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -720,10 +747,18 @@ document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
       await apiFetch(`jobs/${id}/toggle`, { method: "POST" });
       await refreshAll();
     } else if (action === "run-job") {
-      btn.disabled = true;
-      const run = await apiFetch(`jobs/${id}/run`, { method: "POST" });
-      await refreshAll();
-      showToast(`${job.name}: ${run.summary}`, run.status === "error" || run.status === "blocked" ? "warn" : "ok");
+      state.runningJobIds.add(id);
+      renderJobs();
+      showToast(`Running "${job.name}"…`, "ok", 2500);
+      try {
+        const run = await apiFetch(`jobs/${id}/run`, { method: "POST" });
+        state.runningJobIds.delete(id);
+        await refreshAll();
+        showToast(`${job.name}: ${run.summary}`, run.status === "error" || run.status === "blocked" ? "warn" : "ok");
+      } finally {
+        state.runningJobIds.delete(id);
+        renderJobs();
+      }
     } else if (action === "edit-job") {
       openJobDialog(job);
     } else if (action === "delete-job") {
@@ -776,8 +811,16 @@ document.getElementById("channels-tbody").addEventListener("click", async (e) =>
 
   try {
     if (action === "test-channel") {
-      const res = await apiFetch(`channels/${id}/test`, { method: "POST" });
-      showToast(res.ok ? `Test sent via ${ch.name}: ${res.detail}` : `Test failed: ${res.detail}`, res.ok ? "ok" : "err");
+      const origLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Testing…";
+      try {
+        const res = await apiFetch(`channels/${id}/test`, { method: "POST" });
+        showToast(res.ok ? `Test sent via ${ch.name}: ${res.detail}` : `Test failed: ${res.detail}`, res.ok ? "ok" : "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
     } else if (action === "edit-channel") {
       openChannelDialog(ch);
     } else if (action === "delete-channel") {

@@ -800,8 +800,18 @@ class SchedulerEngine:
 
         asyncio.create_task(_runner(), name=f"job-{job_id}")
 
+    def is_running(self, job_id: str) -> bool:
+        return job_id in self._in_flight
+
+    def running_job_ids(self) -> List[str]:
+        return sorted(self._in_flight)
+
     async def run_job_now(self, job_id: str, force_notify: bool = False) -> Optional[Dict[str, Any]]:
         job = self.db.get_job(job_id)
         if not job:
             return None
-        return await self.executor.execute_job(job, force_notify_test=force_notify)
+        self._in_flight.add(job_id)
+        try:
+            return await self.executor.execute_job(job, force_notify_test=force_notify)
+        finally:
+            self._in_flight.discard(job_id)

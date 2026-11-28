@@ -75,6 +75,9 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    def _with_running_state(job: dict) -> dict:
+        return {**job, "is_running": engine.is_running(job["id"])}
+
     @app.get("/api/health")
     async def health():
         return {
@@ -83,6 +86,7 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
             "timezone": default_tz,
             "supervisor_connected": bool(os.environ.get("SUPERVISOR_TOKEN")),
             "playwright_available": playwright_available(),
+            "running_job_ids": engine.running_job_ids(),
             "job_count": len(db.list_jobs()),
             "channel_count": len(db.list_channels()),
         }
@@ -106,32 +110,32 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
 
     @app.get("/api/jobs", response_model=List[JobOut])
     async def list_jobs():
-        return db.list_jobs()
+        return [_with_running_state(j) for j in db.list_jobs()]
 
     @app.post("/api/jobs", response_model=JobOut, status_code=201)
     async def create_job(payload: JobPayload):
-        return db.create_job(payload)
+        return _with_running_state(db.create_job(payload))
 
     @app.get("/api/jobs/{job_id}", response_model=JobOut)
     async def get_job(job_id: str):
         job = db.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
-        return job
+        return _with_running_state(job)
 
     @app.put("/api/jobs/{job_id}", response_model=JobOut)
     async def update_job(job_id: str, payload: JobPayload):
         updated = db.update_job(job_id, payload)
         if not updated:
             raise HTTPException(status_code=404, detail="Job not found")
-        return updated
+        return _with_running_state(updated)
 
     @app.post("/api/jobs/{job_id}/toggle", response_model=JobOut)
     async def toggle_job(job_id: str):
         updated = db.toggle_job(job_id)
         if not updated:
             raise HTTPException(status_code=404, detail="Job not found")
-        return updated
+        return _with_running_state(updated)
 
     @app.delete("/api/jobs/{job_id}")
     async def delete_job(job_id: str):

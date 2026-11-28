@@ -292,6 +292,32 @@ body {
 .pill-warn { color: var(--warn); border-color: var(--warn); }
 .pill-err { color: var(--err); border-color: var(--err); }
 .pill-muted { color: var(--muted); }
+.pill-running {
+  color: var(--brand);
+  border-color: var(--brand);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.btn[disabled] {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.spinner {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
 
 /* Responsive Table */
 .table-wrapper {
