@@ -400,7 +400,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
     def test_plain_http_clients_send_api_client_headers(self) -> None:
         executor = JobExecutor(db=None, dispatcher=None)  # type: ignore[arg-type]
-        for client in ("httpx", "curl"):
+        for client in ("httpx", "node"):
             with self.subTest(client=client):
                 MockServerState.last_page_headers = {}
                 job = {"config": {"url": f"{self.base_url}/page", "http_client": client,
@@ -412,7 +412,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 self.assertNotIn("python-httpx", ua)
 
         MockServerState.last_page_headers = {}
-        job = {"config": {"url": f"{self.base_url}/page", "http_client": "curl",
+        job = {"config": {"url": f"{self.base_url}/page", "http_client": "node",
                           "headers": {"user-agent": "MyAgent/1.0", "X-Test": "yes"}}}
         asyncio.run(executor._run_http(job))
         self.assertEqual(MockServerState.last_page_headers.get("user-agent"), "MyAgent/1.0")

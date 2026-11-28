@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -29,6 +30,8 @@ from app.notifiers import (
 )
 
 logger = logging.getLogger("scheduler.engine")
+
+NODE_FETCH_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "node_fetch.mjs")
 
 # Plain HTTP requests identify like a regular API client (Postman/Insomnia) instead of httpx's
 # default "python-httpx/x.y" user-agent, which Cloudflare and other WAFs commonly reject outright.
@@ -97,17 +100,20 @@ def build_request_headers(custom: Any) -> Dict[str, str]:
     return headers
 
 
-def _parse_curl_header_dump(raw: str) -> httpx.Headers:
-    """Return the headers of the final response from a curl --dump-header file (skips redirects/100s)."""
-    blocks = [b for b in re.split(r"\r?\n\r?\n", raw) if b.strip().startswith("HTTP/")]
-    if not blocks:
-        return httpx.Headers()
-    pairs: List[Tuple[str, str]] = []
-    for line in blocks[-1].splitlines()[1:]:
-        if ":" in line:
-            name, _, value = line.partition(":")
-            pairs.append((name.strip(), value.strip()))
-    return httpx.Headers(pairs)
+def find_node_binary() -> Optional[str]:
+    """Locate a Node.js binary: $NODE_BINARY, Playwright's bundled driver node, then PATH."""
+    candidates = [os.environ.get("NODE_BINARY", "").strip()]
+    try:
+        import playwright
+
+        candidates.append(os.path.join(os.path.dirname(playwright.__file__), "driver", "node"))
+    except ImportError:
+        pass
+    candidates.append(shutil.which("node") or "")
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
 
 
 def _decode_body(data: bytes, content_type: str) -> str:
@@ -386,76 +392,55 @@ class JobExecutor:
             resp = await client.request(method, url, headers=headers, content=body if body else None)
             return resp.status_code, resp.headers, resp.text
 
-    async def _fetch_curl(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
-        """Fetch with the system curl binary (libcurl TLS/HTTP2 stack, the same one Insomnia uses)."""
+    async def _fetch_node(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Fetch with Node.js's built-in https stack (the runtime Postman uses) via app/node_fetch.mjs.
+
+        Some Cloudflare-protected sites (e.g. BookMyShow) reject Python's/curl's TLS fingerprint but
+        accept Node's, which is why a page can load in Postman yet return 403 from httpx.
+        """
         url = (cfg.get("url") or "").strip()
         if not url:
             raise ValueError("URL is required")
-        curl_bin = shutil.which("curl")
-        if not curl_bin:
-            raise RuntimeError("curl is not installed in this environment; switch the job's HTTP client to httpx")
-        method = (cfg.get("method") or "GET").upper()
+        node_bin = find_node_binary()
+        if not node_bin:
+            raise RuntimeError("Node.js is not available; install playwright or set NODE_BINARY, or use the httpx client")
         timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25"))
-        headers = build_request_headers(cfg.get("headers"))
-        body = cfg.get("body")
-        body_bytes = str(body).encode("utf-8") if body else None
-
-        with tempfile.TemporaryDirectory(prefix="cron-curl-") as tmp:
-            header_file = os.path.join(tmp, "headers")
-            body_file = os.path.join(tmp, "body")
-            args = [
-                curl_bin,
-                "--silent",
-                "--show-error",
-                "--location",
-                "--compressed",
-                "--max-time", str(timeout),
-                "--dump-header", header_file,
-                "--output", body_file,
-                "--write-out", "%{http_code}",
-            ]
-            if method == "HEAD":
-                args.append("--head")
-            elif method != "GET" or body_bytes:
-                args += ["--request", method]
-            for name, value in headers.items():
-                args += ["--header", f"{name}: {value}"]
-            if body_bytes:
-                args += ["--data-binary", "@-"]
-            args += ["--url", url]
-
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdin=asyncio.subprocess.PIPE if body_bytes else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        request = {
+            "url": url,
+            "method": (cfg.get("method") or "GET").upper(),
+            "headers": build_request_headers(cfg.get("headers")),
+            "body": str(cfg["body"]) if cfg.get("body") else None,
+            "timeout_ms": int(timeout * 1000),
+        }
+        proc = await asyncio.create_subprocess_exec(
+            node_bin,
+            NODE_FETCH_SCRIPT,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=tempfile.gettempdir(),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(json.dumps(request).encode("utf-8")), timeout=timeout + 10
             )
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(body_bytes), timeout=timeout + 5)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise RuntimeError(f"curl timed out after {timeout:.0f}s")
-            if proc.returncode != 0:
-                err = stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"curl exited with code {proc.returncode}: {err}")
-
-            resp_headers = httpx.Headers()
-            if os.path.exists(header_file):
-                with open(header_file, "r", encoding="latin-1") as fh:
-                    resp_headers = _parse_curl_header_dump(fh.read())
-            data = b""
-            if os.path.exists(body_file):
-                with open(body_file, "rb") as fh:
-                    data = fh.read()
-            status_code = int(stdout.decode().strip() or 0)
-            return status_code, resp_headers, _decode_body(data, resp_headers.get("content-type", ""))
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(f"Node fetch timed out after {timeout:.0f}s")
+        if proc.returncode != 0:
+            err = stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Node fetch failed: {err or f'exit code {proc.returncode}'}")
+        result = json.loads(stdout)
+        resp_headers = httpx.Headers([(str(k), str(v)) for k, v in result.get("headers", [])])
+        data = base64.b64decode(result.get("body_b64") or "")
+        return int(result["status"]), resp_headers, _decode_body(data, resp_headers.get("content-type", ""))
 
     async def _fetch_plain(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
-        """Non-browser fetch using the job's chosen HTTP client (httpx by default, or curl)."""
+        """Non-browser fetch using the job's chosen HTTP client (httpx by default, or node)."""
         client = str(cfg.get("http_client") or "httpx").lower()
-        if client == "curl":
-            return await self._fetch_curl(cfg)
+        if client == "node":
+            return await self._fetch_node(cfg)
         return await self._fetch_httpx(cfg)
 
     @staticmethod
@@ -557,7 +542,7 @@ class JobExecutor:
                 case_sensitive=bool(cfg.get("case_sensitive", False)),
                 prev_hash=job.get("last_hash"),
             )
-            prefix = "[JS] " if use_js else ("[curl] " if str(cfg.get("http_client") or "").lower() == "curl" else "")
+            prefix = "[JS] " if use_js else ("[node] " if str(cfg.get("http_client") or "").lower() == "node" else "")
             return ExecutionResult(
                 status="matched" if matched else "ok",
                 matched=matched,

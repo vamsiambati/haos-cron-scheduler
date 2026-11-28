@@ -412,7 +412,7 @@ function openJobDialog(job = null) {
   document.getElementById("job-json-path").value = cfg.json_path || "";
   document.getElementById("job-web-value").value = cfg.match_value || "";
   document.getElementById("job-headers").value = cfg.headers ? JSON.stringify(cfg.headers) : "";
-  document.getElementById("job-http-client").value = cfg.http_client === "curl" ? "curl" : "httpx";
+  document.getElementById("job-http-client").value = cfg.http_client === "node" ? "node" : "httpx";
 
   const renderJs = Boolean(cfg.render_js);
   document.getElementById("job-render-js").checked = renderJs;
