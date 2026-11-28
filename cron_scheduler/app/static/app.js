@@ -637,6 +637,28 @@ function renderRunDetailsBody(d) {
         + `<p>${escapeHtml(u.summary || "")}</p>${renderRunDetailsBody(u.details || {})}</details>`);
     });
   }
+  if (Array.isArray(d.webhooks)) {
+    d.webhooks.forEach((w) => {
+      const req = w.request || {};
+      const resp = w.response || {};
+      const statusText = w.error
+        ? `error: ${w.error}`
+        : `HTTP ${resp.status ?? "?"}`;
+      const { headers: reqHeaders, body: reqBody, ...reqRest } = req;
+      const reqMeta = { ...reqRest, ...(w.ms !== undefined ? { ms: w.ms } : {}) };
+      const { headers: respHeaders, body_excerpt: respBody, ...respRest } = resp;
+      parts.push(
+        `<details class="run-details" open>`
+        + `<summary>Webhook: ${escapeHtml(w.channel_name || "Webhook")} (${escapeHtml(req.method || "POST")} ${escapeHtml(req.url || "")} &rarr; ${escapeHtml(statusText)})</summary>`
+        + `<h4>Webhook Request</h4>${kv(reqMeta)}${headerBlock(reqHeaders)}${textBlock("Body", reqBody)}`
+        + (w.error && !resp.status ? `<p class="error-msg" style="display:block">${escapeHtml(w.error)}</p>` : "")
+        + (Object.keys(resp).length
+          ? `<h4>Webhook Response</h4>${kv(respRest)}${headerBlock(respHeaders)}${textBlock(`Body (first ${(respBody || "").length} chars)`, respBody)}`
+          : "")
+        + `</details>`
+      );
+    });
+  }
   if (d.truncated) parts.push(`<p class="muted">Some details were trimmed to fit the storage limit.</p>`);
   parts.push(`<details><summary class="muted">Raw JSON</summary><pre class="excerpt">${escapeHtml(JSON.stringify(d, null, 2))}</pre></details>`);
   return parts.join("");

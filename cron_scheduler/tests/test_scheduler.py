@@ -1218,6 +1218,59 @@ class WebhookCustomizationTests(unittest.TestCase):
             self.assertEqual(req["headers"]["x-job"], "movie_watch")
             self.assertEqual(json.loads(req["raw"]), {"custom": "Movie Watch", "open": True})
 
+    def test_webhook_request_response_recorded_in_run_details(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "wh_logs.db")
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            client = TestClient(create_app(db_path=db_path, start_scheduler=False))
+            try:
+                ch = client.post("/api/channels", json={
+                    "name": "Audit Hook",
+                    "channel_type": "webhook",
+                    "is_default": False,
+                    "config": {
+                        "url": self.url,
+                        "method": "POST",
+                        "headers": {"x-webhook-secret": "super-secret", "X-Job": "{{job_slug}}"},
+                        "body": '{"summary": "{{summary}}"}',
+                    },
+                }).json()
+                job = client.post("/api/jobs", json={
+                    "name": "Audit Job",
+                    "job_type": "reminder",
+                    "cron_expr": "0 9 * * *",
+                    "channel_ids": [ch["id"]],
+                    "notify_on": "always",
+                    "cooldown_minutes": 0,
+                    "config": {"reminder_message": "Rate 123"},
+                }).json()
+
+                run = client.post(f"/api/jobs/{job['id']}/run").json()
+                self.assertTrue(run["notified"])
+                self.assertTrue(run["has_details"])
+
+                run_detail = client.get(f"/api/runs/{run['id']}").json()["details"]
+                self.assertIn("webhooks", run_detail)
+                wh = run_detail["webhooks"][0]
+                self.assertEqual(wh["channel_name"], "Audit Hook")
+                self.assertTrue(wh["ok"])
+                self.assertEqual(wh["request"]["method"], "POST")
+                self.assertEqual(wh["request"]["url"], self.url)
+                self.assertEqual(wh["request"]["headers"]["x-webhook-secret"], "***")
+                self.assertEqual(wh["request"]["headers"]["X-Job"], "audit_job")
+                self.assertEqual(json.loads(wh["request"]["body"]), {"summary": "Rate 123"})
+                self.assertEqual(wh["response"]["status"], 200)
+                self.assertEqual(wh["response"]["body_excerpt"], "ok")
+
+                # Also present in job Logs endpoint (/api/jobs/{id}/runs)
+                job_runs = client.get(f"/api/jobs/{job['id']}/runs").json()
+                self.assertEqual(job_runs[0]["details"]["webhooks"][0]["response"]["status"], 200)
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,8 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -17,6 +18,27 @@ IF_BLOCK_PATTERN = re.compile(
     r"\{\{#if\s+([a-zA-Z0-9_]+)\s*\}\}((?:(?!\{\{#if\b).)*?)\{\{/if\}\}",
     re.DOTALL,
 )
+_SENSITIVE_HEADER_KEYS = {
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-webhook-secret",
+}
+
+
+def _redact_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    """Return a copy of headers safe for run history (masks auth/secret/token values)."""
+    masked: Dict[str, str] = {}
+    for k, v in headers.items():
+        lk = str(k).lower()
+        if lk in _SENSITIVE_HEADER_KEYS or "secret" in lk or "token" in lk:
+            masked[str(k)] = "***"
+        else:
+            masked[str(k)] = str(v)
+    return masked
 
 
 def render_template(template: str, context: Dict[str, Any]) -> str:
@@ -266,42 +288,64 @@ class NotificationDispatcher:
         context: Dict[str, Any],
     ) -> Tuple[bool, str]:
         """Send a notification or action to a single channel. Returns (ok, detail)."""
+        ok, detail, _trace = await self.send_to_channel_with_trace(channel, title, message, context)
+        return ok, detail
+
+    async def send_to_channel_with_trace(
+        self,
+        channel: Dict[str, Any],
+        title: str,
+        message: str,
+        context: Dict[str, Any],
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Send a notification or action to a single channel. Returns (ok, detail, trace)."""
         ctype = channel.get("channel_type", "")
         cfg = channel.get("config") or {}
 
         try:
             if ctype == "ha_notify":
-                return await self._send_ha_service(
+                ok, detail = await self._send_ha_service(
                     service=cfg.get("service") or os.environ.get("SCHEDULER_DEFAULT_NOTIFY", "notify.notify"),
                     title=title,
                     message=message,
                     extra_data=cfg.get("data") if isinstance(cfg.get("data"), dict) else None,
                     target_url=str(context.get("target") or ""),
                 )
+                return ok, detail, None
             if ctype == "ha_persistent":
-                return await self._send_ha_persistent(
+                ok, detail = await self._send_ha_persistent(
                     title=title,
                     message=message,
                     notification_id=cfg.get("notification_id") or f"cron_{context.get('job_id', 'alert')}",
                 )
+                return ok, detail, None
             if ctype == "ha_service":
-                return await self._send_arbitrary_ha_service(cfg, title, message, context)
+                ok, detail = await self._send_arbitrary_ha_service(cfg, title, message, context)
+                return ok, detail, None
             if ctype == "ha_event":
-                return await self._send_arbitrary_ha_event(cfg, title, message, context)
+                ok, detail = await self._send_arbitrary_ha_event(cfg, title, message, context)
+                return ok, detail, None
             if ctype == "webhook":
-                return await self._send_webhook(cfg, title, message, context)
+                ok, detail, trace = await self._send_webhook_with_trace(cfg, title, message, context)
+                trace["channel_id"] = channel.get("id")
+                trace["channel_name"] = channel.get("name") or "Webhook"
+                return ok, detail, trace
             if ctype == "ntfy":
-                return await self._send_ntfy(cfg, title, message, context)
+                ok, detail = await self._send_ntfy(cfg, title, message, context)
+                return ok, detail, None
             if ctype == "discord":
-                return await self._send_discord(cfg, title, message)
+                ok, detail = await self._send_discord(cfg, title, message)
+                return ok, detail, None
             if ctype == "slack":
-                return await self._send_slack(cfg, title, message)
+                ok, detail = await self._send_slack(cfg, title, message)
+                return ok, detail, None
             if ctype == "telegram":
-                return await self._send_telegram(cfg, title, message)
-            return False, f"Unsupported channel_type: {ctype}"
+                ok, detail = await self._send_telegram(cfg, title, message)
+                return ok, detail, None
+            return False, f"Unsupported channel_type: {ctype}", None
         except Exception as exc:
             logger.exception("Notification error on channel %s (%s)", channel.get("name"), ctype)
-            return False, str(exc)
+            return False, str(exc), None
 
     async def _call_ha_service(self, domain: str, service: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
         base_url, token = get_supervisor_settings()
@@ -381,52 +425,95 @@ class NotificationDispatcher:
     async def _send_webhook(
         self, cfg: Dict[str, Any], title: str, message: str, context: Dict[str, Any]
     ) -> Tuple[bool, str]:
-        url = (cfg.get("url") or "").strip()
-        if not url:
-            return False, "Webhook URL is required"
-        method = (cfg.get("method") or "POST").upper()
-        full_ctx = {**context, "title": title, "message": message}
+        ok, detail, _trace = await self._send_webhook_with_trace(cfg, title, message, context)
+        return ok, detail
 
+    async def _send_webhook_with_trace(
+        self, cfg: Dict[str, Any], title: str, message: str, context: Dict[str, Any]
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        url = (cfg.get("url") or "").strip()
+        method = (cfg.get("method") or "POST").upper()
+        t0 = time.monotonic()
+        trace: Dict[str, Any] = {
+            "channel_type": "webhook",
+            "ok": False,
+            "request": {"method": method, "url": url, "headers": {}},
+        }
+        if not url:
+            trace["detail"] = "Webhook URL is required"
+            trace["error"] = trace["detail"]
+            return False, trace["detail"], trace
+
+        full_ctx = {**context, "title": title, "message": message}
         raw_headers = cfg.get("headers")
         if isinstance(raw_headers, str) and raw_headers.strip():
             try:
                 raw_headers = json.loads(raw_headers)
             except json.JSONDecodeError:
-                return False, "Webhook headers must be valid JSON"
+                trace["detail"] = "Webhook headers must be valid JSON"
+                trace["error"] = trace["detail"]
+                return False, trace["detail"], trace
         if raw_headers not in (None, "") and not isinstance(raw_headers, dict):
-            return False, "Webhook headers must be a JSON object"
+            trace["detail"] = "Webhook headers must be a JSON object"
+            trace["error"] = trace["detail"]
+            return False, trace["detail"], trace
 
         headers: Dict[str, str] = {}
         if isinstance(raw_headers, dict):
             rendered_headers = render_nested_templates(raw_headers, full_ctx)
             headers.update({str(k): str(v) for k, v in rendered_headers.items()})
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            if method == "POST":
-                default_payload = {
-                    "title": title,
-                    "message": message,
-                    "job_id": context.get("job_id"),
-                    "job_name": context.get("job_name"),
-                    "status": context.get("status"),
-                    "matched": context.get("matched"),
-                    "target": context.get("target"),
-                    "summary": context.get("summary"),
-                    "timestamp": context.get("timestamp"),
-                }
-                kind, rendered_body = _render_webhook_body(cfg.get("body"), full_ctx, default_payload)
-                has_content_type = any(k.lower() == "content-type" for k in headers)
-                if not has_content_type:
-                    headers["Content-Type"] = "application/json" if kind == "json" else "text/plain; charset=utf-8"
-                if kind == "json":
-                    resp = await client.request(method, url, headers=headers, json=rendered_body)
-                else:
-                    resp = await client.request(method, url, headers=headers, content=rendered_body.encode("utf-8"))
+        req_kwargs: Dict[str, Any] = {}
+        if method == "POST":
+            default_payload = {
+                "title": title,
+                "message": message,
+                "job_id": context.get("job_id"),
+                "job_name": context.get("job_name"),
+                "status": context.get("status"),
+                "matched": context.get("matched"),
+                "target": context.get("target"),
+                "summary": context.get("summary"),
+                "timestamp": context.get("timestamp"),
+            }
+            kind, rendered_body = _render_webhook_body(cfg.get("body"), full_ctx, default_payload)
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json" if kind == "json" else "text/plain; charset=utf-8"
+            if kind == "json":
+                req_kwargs["json"] = rendered_body
+                trace["request"]["body"] = json.dumps(rendered_body, indent=2, ensure_ascii=False)[:4000]
             else:
-                resp = await client.request(method, url, headers=headers)
-            if resp.status_code >= 400:
-                return False, f"Webhook {resp.status_code}: {resp.text[:300]}"
-        return True, f"Webhook {resp.status_code}"
+                req_kwargs["content"] = rendered_body.encode("utf-8")
+                trace["request"]["body"] = rendered_body[:4000]
+
+        trace["request"]["headers"] = _redact_headers(headers)
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.request(method, url, headers=headers, **req_kwargs)
+        except Exception as exc:
+            trace["ms"] = int((time.monotonic() - t0) * 1000)
+            trace["error"] = str(exc)
+            trace["detail"] = str(exc)
+            return False, str(exc), trace
+
+        trace["ms"] = int((time.monotonic() - t0) * 1000)
+        trace["response"] = {
+            "status": resp.status_code,
+            "content_type": str(resp.headers.get("content-type", "")),
+            "body_chars": len(resp.text),
+            "headers": {str(k): str(v) for k, v in resp.headers.items()},
+            "body_excerpt": resp.text[:4000],
+        }
+        if resp.status_code >= 400:
+            detail = f"Webhook {resp.status_code}: {resp.text[:300]}"
+            trace["detail"] = detail
+            trace["error"] = detail
+            return False, detail, trace
+
+        trace["ok"] = True
+        trace["detail"] = f"Webhook {resp.status_code}"
+        return True, trace["detail"], trace
 
     async def _send_ntfy(
         self, cfg: Dict[str, Any], title: str, message: str, context: Dict[str, Any]

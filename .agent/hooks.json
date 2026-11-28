@@ -1,0 +1,11 @@
+{
+  "auto-bump-addon-version": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/bump_version.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

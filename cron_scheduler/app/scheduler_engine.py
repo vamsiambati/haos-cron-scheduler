@@ -1141,6 +1141,7 @@ class JobExecutor:
         message = result.custom_message or render_template(job.get("message_template") or "{{summary}}", context)
 
         overrides = (job.get("config") or {}).get("webhook_overrides") or {}
+        webhook_traces: List[Dict[str, Any]] = []
         any_sent = False
         for ch in targets:
             effective_ch = ch
@@ -1155,11 +1156,15 @@ class JobExecutor:
                     if ov.get("body") not in (None, ""):
                         merged_cfg["body"] = ov["body"]
                     effective_ch = {**ch, "config": merged_cfg}
-            ok, detail = await self.dispatcher.send_to_channel(effective_ch, title, message, context)
+            ok, detail, trace = await self.dispatcher.send_to_channel_with_trace(effective_ch, title, message, context)
+            if trace is not None:
+                webhook_traces.append(trace)
             if ok:
                 any_sent = True
             else:
                 logger.warning("Failed notifying via %s: %s", ch["name"], detail)
+        if webhook_traces:
+            result.details["webhooks"] = webhook_traces
         return any_sent
 
 

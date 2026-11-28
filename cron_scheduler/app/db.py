@@ -16,7 +16,7 @@ from app.models import ChannelPayload, JobPayload
 
 MAX_DETAILS_BYTES = 64_000
 # Bulky free-text fields, trimmed (in this order of preference) when a details record is too large.
-_TRIMMABLE_KEYS = ("body_excerpt", "stdout", "stderr", "extracted", "headers")
+_TRIMMABLE_KEYS = ("body_excerpt", "body", "stdout", "stderr", "extracted", "headers")
 
 
 def _encoded_size(value: Any) -> int:
