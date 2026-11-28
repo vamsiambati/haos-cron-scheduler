@@ -1,0 +1,63 @@
+# Cron Scheduler & Notifier
+
+Schedule cron jobs every 5 minutes (or any cron schedule), render JS/SSR webpages with headless Chromium (Playwright), run arbitrary Python/Bash code, and trigger native Home Assistant events, entities, and notifications.
+
+## Configuration
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `timezone` | `Asia/Kolkata` | IANA timezone used when evaluating cron expressions (unless overridden per job). |
+| `log_level` | `info` | Uvicorn & scheduler log verbosity (`debug`, `info`, `warning`, `error`). |
+| `default_ha_notify_service` | `notify.notify` | Default Home Assistant notification service (e.g., `notify.mobile_app_pixel_8`). |
+| `publish_ha_entities` | `true` | Automatically update `binary_sensor.cron_scheduler_<slug>` and `sensor.cron_scheduler_<slug>` in Home Assistant. |
+| `fire_ha_events` | `true` | Automatically fire `cron_scheduler_triggered` events in Home Assistant when a job matches. |
+| `request_timeout_seconds` | `25` | Default HTTP/Playwright timeout for webpage/API checks. |
+| `command_timeout_seconds` | `60` | Default execution timeout for Python/Bash/shell jobs. |
+
+## Job Types
+
+1. **Webpage / HTTP + Playwright JS/SSR Monitor (`http`)**
+   - Supports fast HTTP polling OR **Headless Chromium (Playwright)** (`render_js: true`) for client-rendered / SSR-hydrated sites.
+   - Optional CSS selector (`css_selector`), `wait_for_selector`, and `wait_ms` post-load delay.
+   - Evaluates `contains_all`, `contains_any`, `not_contains`, `regex`, `status_code`, or `content_changed`.
+
+2. **JSON / REST API Poller (`api`)**
+   - Fetches JSON and extracts a dot/index path such as `data.shows.0.status` or `items.length`.
+   - Evaluates `truthy`, `equals`, `not_equals`, `contains`, `regex`, `gt`, `lt`, `len_gt`, or `content_changed`.
+
+3. **Generic Code / Script Runner (`command`)**
+   - Paste **any Python 3 or Bash script** directly in the UI, or run a shell command/file in `/config` or `/share`.
+   - **Smart JSON Contract**: If your script prints a JSON line containing `"matched": true|false` (plus optional `"summary"`, `"title"`, `"message"`), the scheduler uses those fields directly!
+   - Otherwise evaluates exit code (`exit_zero`, `exit_nonzero`), `stdout_contains`, `stdout_regex`, or `output_changed`.
+
+4. **Reminder (`reminder`)**
+   - Fires on the cron schedule—ideal for recurring alerts and HA automation triggers.
+
+## Home Assistant Triggers & Entities
+
+Every job automatically integrates with Home Assistant (when `homeassistant_api: true` is active):
+
+- **Binary Sensor & Sensor Entities**:
+  - `binary_sensor.cron_scheduler_<job_slug>` (`on` when matched, `off` otherwise)
+  - `sensor.cron_scheduler_<job_slug>` (`matched`, `ok`, `blocked`, or `error` with `summary`, `target`, `last_run`, and `excerpt` attributes)
+- **Home Assistant Event Trigger**:
+  ```yaml
+  trigger:
+    - platform: event
+      event_type: cron_scheduler_triggered
+      event_data:
+        job_slug: avengers_doomsday_dolby_cinema
+        matched: true
+  ```
+- **Action Channels**: `ha_notify`, `ha_persistent`, `ha_service` (call any script/light/TTS service), `ha_event`, `webhook`, `ntfy`, `discord`, `slack`, and `telegram`.
+
+## Cron Expression Syntax
+
+Supports standard 5-field cron expressions (`minute hour dom month dow`) plus macros and `@every` intervals:
+- `*/5 * * * *` or `@every 5m` — Every 5 minutes
+- `0 9 * * 1-5` — Weekdays at 09:00
+- `@hourly`, `@daily`, `@weekly`, `@monthly`
+
+## Important Note on Cloudflare / Anti-Bot Websites
+
+Headless Chromium handles JavaScript rendering and SSR hydration, **but** websites actively gating requests behind Cloudflare Turnstile / CAPTCHA / anti-bot challenges (such as `in.bookmyshow.com` returning `HTTP 403 Attention Required!`) will still be blocked by Cloudflare. This add-on **does not** attempt to bypass CAPTCHAs or anti-bot gates; instead, it records the run status as `blocked` and can notify you or trigger an HA error automation when `notify_on_error` is enabled.

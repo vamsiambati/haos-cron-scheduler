@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Cron Scheduler &amp; Notifier</title>
+  <link rel="stylesheet" href="static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">⏰</div>
+        <div>
+          <h1>Cron Scheduler &amp; Notifier</h1>
+          <p class="subtitle">Home Assistant Add-on &bull; <span id="ha-status-pill" class="pill pill-muted">Checking status…</span></p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="btn-open-templates">Templates</button>
+        <button type="button" class="btn btn-primary" id="btn-new-job">+ New Cron Job</button>
+      </div>
+    </header>
+
+    <section class="stats-grid" aria-label="Summary">
+      <div class="stat-card">
+        <span class="stat-label">Scheduled Jobs</span>
+        <strong class="stat-value" id="stat-total-jobs">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Active</span>
+        <strong class="stat-value" id="stat-active-jobs">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Channels</span>
+        <strong class="stat-value" id="stat-channels">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Recent Alerts</span>
+        <strong class="stat-value" id="stat-notified">0</strong>
+      </div>
+    </section>
+
+    <nav class="tabs" aria-label="Primary sections">
+      <button type="button" class="tab-btn is-active" data-tab="jobs" aria-selected="true">Cron Jobs</button>
+      <button type="button" class="tab-btn" data-tab="channels" aria-selected="false">Notification Channels &amp; Actions</button>
+      <button type="button" class="tab-btn" data-tab="runs" aria-selected="false">Execution History</button>
+    </nav>
+
+    <main>
+      <!-- JOBS TAB -->
+      <section id="tab-jobs" class="tab-panel">
+        <div class="panel-header">
+          <h2 id="jobs-table-caption">Scheduled Jobs</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-jobs">Refresh</button>
+        </div>
+
+        <div id="jobs-empty" class="empty-state" hidden>
+          <p>No cron jobs configured yet.</p>
+          <p class="muted">Run HTTP/Playwright monitors, JSON API pollers, custom Python/Bash code, or reminders every 5 minutes or on any cron schedule.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-secondary" id="btn-empty-templates">Browse Templates</button>
+            <button type="button" class="btn btn-primary" id="btn-empty-new-job">Create First Job</button>
+          </div>
+        </div>
+
+        <div id="jobs-table-wrap" tabindex="0" role="region" aria-labelledby="jobs-table-caption" class="table-wrapper">
+          <table id="jobs-table">
+            <caption class="visually-hidden">Scheduled cron jobs</caption>
+            <thead>
+              <tr>
+                <th>Job &amp; HA Entity</th>
+                <th>Type &amp; Target</th>
+                <th>Schedule</th>
+                <th>Last Status</th>
+                <th>Enabled</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- CHANNELS TAB -->
+      <section id="tab-channels" class="tab-panel" hidden>
+        <div class="panel-header">
+          <h2 id="channels-table-caption">Notification Channels &amp; HA Actions</h2>
+          <div class="panel-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-discover-ha">Discover HA Services</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-new-channel">+ Add Channel</button>
+          </div>
+        </div>
+
+        <div id="ha-services-banner" class="info-banner" hidden></div>
+
+        <div id="channels-table-wrap" tabindex="0" role="region" aria-labelledby="channels-table-caption" class="table-wrapper">
+          <table id="channels-table">
+            <caption class="visually-hidden">Configured notification channels</caption>
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th>Provider</th>
+                <th>Target</th>
+                <th>Default</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="channels-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- RUNS TAB -->
+      <section id="tab-runs" class="tab-panel" hidden>
+        <div class="panel-header">
+          <h2 id="runs-table-caption">Recent Execution History</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-runs">Refresh</button>
+        </div>
+
+        <div id="runs-table-wrap" tabindex="0" role="region" aria-labelledby="runs-table-caption" class="table-wrapper">
+          <table id="runs-table">
+            <caption class="visually-hidden">Recent job runs</caption>
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Time</th>
+                <th>Status</th>
+                <th>Notified</th>
+                <th>Summary</th>
+                <th>Duration</th>
+              </tr>
+            </thead>
+            <tbody id="runs-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- JOB MODAL -->
+  <dialog id="job-dialog" aria-labelledby="job-dialog-title" closedby="closerequest">
+    <div class="dialog-header">
+      <h1 id="job-dialog-title">New Cron Job</h1>
+      <button type="button" class="icon-btn" id="btn-close-job-dialog" aria-label="Close dialog">&times;</button>
+    </div>
+    <form id="job-form" novalidate>
+      <input type="hidden" id="job-id">
+
+      <div class="form-grid">
+        <div class="field span-2">
+          <label for="job-name">Job Name *</label>
+          <input type="text" id="job-name" required maxlength="120" placeholder="e.g. Check Movie Showtimes or API Release" data-error="job-name-err" autofocus>
+          <span id="job-name-err" class="error-msg">Please enter a job name.</span>
+        </div>
+
+        <div class="field span-2">
+          <label for="job-desc">Description</label>
+          <input type="text" id="job-desc" maxlength="500" placeholder="Optional note about what this job checks">
+        </div>
+
+        <div class="field">
+          <label for="job-type">Job Type *</label>
+          <select id="job-type" required>
+            <option value="http">Webpage / HTTP (+ Playwright JS/SSR)</option>
+            <option value="api">JSON / REST API Poller</option>
+            <option value="command">Custom Code / Script (Python, Bash, Shell)</option>
+            <option value="reminder">Cron Reminder</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="job-timezone">Timezone *</label>
+          <input type="text" id="job-timezone" required list="tz-list" placeholder="Asia/Kolkata" data-error="job-tz-err">
+          <datalist id="tz-list">
+            <option value="Asia/Kolkata"></option>
+            <option value="UTC"></option>
+            <option value="America/New_York"></option>
+            <option value="America/Los_Angeles"></option>
+            <option value="Europe/London"></option>
+            <option value="Europe/Berlin"></option>
+            <option value="Australia/Sydney"></option>
+          </datalist>
+          <span id="job-tz-err" class="error-msg">Timezone is required.</span>
+        </div>
+
+        <div class="field span-2">
+          <label for="job-cron">Cron Expression * <span class="hint">(e.g. */5 * * * *, @every 5m, @hourly, @daily)</span></label>
+          <div class="inline-row">
+            <input type="text" id="job-cron" required placeholder="*/5 * * * *" data-error="job-cron-err">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-preview-cron">Preview Runs</button>
+          </div>
+          <div class="preset-chips" aria-label="Cron presets">
+            <button type="button" class="chip" data-cron="*/5 * * * *">Every 5m</button>
+            <button type="button" class="chip" data-cron="*/15 * * * *">Every 15m</button>
+            <button type="button" class="chip" data-cron="0 * * * *">Hourly</button>
+            <button type="button" class="chip" data-cron="0 9 * * *">Daily 09:00</button>
+            <button type="button" class="chip" data-cron="0 20 * * 2">Tue 20:00</button>
+          </div>
+          <span id="job-cron-err" class="error-msg">Enter a valid 5-field cron expression or @every 5m alias.</span>
+          <div id="cron-preview-box" class="preview-box" hidden></div>
+        </div>
+      </div>
+
+      <!-- HTTP / API Fields -->
+      <fieldset id="fs-web" class="sub-fieldset">
+        <legend>Target &amp; Condition</legend>
+        <div class="form-grid">
+          <div class="field span-2">
+            <label for="job-url">Target URL *</label>
+            <input type="url" id="job-url" placeholder="https://example.com/status" data-error="job-url-err">
+            <span id="job-url-err" class="error-msg">Enter a valid http(s) URL.</span>
+          </div>
+
+          <div class="field">
+            <label for="job-method">HTTP Method</label>
+            <select id="job-method">
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="HEAD">HEAD</option>
+            </select>
+          </div>
+
+          <div class="field" id="wrap-css-selector">
+            <label for="job-css">CSS Selector <span class="hint">(optional)</span></label>
+            <input type="text" id="job-css" placeholder=".showtimes, #main-content">
+          </div>
+
+          <div class="field" id="wrap-json-path" hidden>
+            <label for="job-json-path">JSON Path <span class="hint">(dot/index, e.g. data.0.status)</span></label>
+            <input type="text" id="job-json-path" placeholder="data.available">
+          </div>
+
+          <div class="field">
+            <label for="job-web-mode">Condition</label>
+            <select id="job-web-mode"></select>
+          </div>
+
+          <div class="field">
+            <label for="job-web-value">Match Value / Keywords <span class="hint">(comma-separated for contains)</span></label>
+            <input type="text" id="job-web-value" placeholder="e.g. Available, DOLBY CINEMA">
+          </div>
+
+          <div class="field span-2" id="wrap-playwright-opts">
+            <div class="checkbox-row">
+              <label><input type="checkbox" id="job-render-js"> Render JavaScript / SSR with Headless Chromium (Playwright)</label>
+            </div>
+            <div class="form-grid" id="playwright-extra" hidden style="margin-top: 0.45rem;">
+              <div class="field">
+                <label for="job-wait-selector">Wait for CSS Selector <span class="hint">(optional)</span></label>
+                <input type="text" id="job-wait-selector" placeholder=".showtime-list">
+              </div>
+              <div class="field">
+                <label for="job-wait-ms">Wait after load (ms)</label>
+                <input type="number" id="job-wait-ms" min="0" max="10000" value="1500">
+              </div>
+            </div>
+          </div>
+
+          <div class="field span-2">
+            <label for="job-headers">Custom Headers <span class="hint">(optional JSON)</span></label>
+            <input type="text" id="job-headers" placeholder='{"Authorization": "Bearer ..."}'>
+          </div>
+        </div>
+      </fieldset>
+
+      <!-- Code / Command Fields -->
+      <fieldset id="fs-command" class="sub-fieldset" hidden>
+        <legend>Custom Code / Script</legend>
+        <div class="form-grid">
+          <div class="field">
+            <label for="job-runtime">Runtime</label>
+            <select id="job-runtime">
+              <option value="python">Python 3 (Inline Script)</option>
+              <option value="bash">Bash (Inline Script)</option>
+              <option value="shell">Shell Command (sh)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="job-cmd-timeout">Timeout (seconds)</label>
+            <input type="number" id="job-cmd-timeout" min="5" max="600" value="60">
+          </div>
+          <div class="field span-2">
+            <label for="job-command">Code or Command * <span class="hint">(Tip: print JSON {"matched": true, "summary": "..."} or use exit code/stdout rules)</span></label>
+            <textarea id="job-command" class="mono code-area" rows="6" placeholder="import json&#10;print(json.dumps({'matched': True, 'summary': 'Check succeeded'}))" data-error="job-cmd-err"></textarea>
+            <span id="job-cmd-err" class="error-msg">Enter code or a shell command to execute.</span>
+          </div>
+          <div class="field">
+            <label for="job-cmd-mode">Fallback Trigger Condition <span class="hint">(when not printing JSON)</span></label>
+            <select id="job-cmd-mode">
+              <option value="exit_zero">Exit code == 0</option>
+              <option value="exit_nonzero">Exit code != 0 (failure alert)</option>
+              <option value="stdout_contains">Stdout contains text</option>
+              <option value="stdout_regex">Stdout matches regex</option>
+              <option value="output_changed">Output changed since last run</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="job-cmd-value">Match Value <span class="hint">(for stdout checks)</span></label>
+            <input type="text" id="job-cmd-value" placeholder="OK">
+          </div>
+        </div>
+      </fieldset>
+
+      <!-- Reminder Fields -->
+      <fieldset id="fs-reminder" class="sub-fieldset" hidden>
+        <legend>Reminder Message</legend>
+        <div class="field">
+          <label for="job-reminder-msg">Message *</label>
+          <textarea id="job-reminder-msg" rows="2" placeholder="Reminder: Take out recycling tonight!" data-error="job-rem-err"></textarea>
+          <span id="job-rem-err" class="error-msg">Enter a reminder message.</span>
+        </div>
+      </fieldset>
+
+      <!-- Home Assistant Triggers & Entities -->
+      <fieldset class="sub-fieldset">
+        <legend>Home Assistant Triggers &amp; Entities</legend>
+        <div class="form-grid">
+          <div class="field span-2 checkbox-row">
+            <label><input type="checkbox" id="job-publish-ha" checked> Sync HA entities (<code>binary_sensor.cron_scheduler_*</code> &amp; <code>sensor.cron_scheduler_*</code>)</label>
+            <label><input type="checkbox" id="job-fire-ha" checked> Fire HA Automation Event on match</label>
+          </div>
+          <div class="field span-2">
+            <label for="job-ha-event">HA Event Type</label>
+            <input type="text" id="job-ha-event" value="cron_scheduler_triggered" placeholder="cron_scheduler_triggered">
+          </div>
+        </div>
+      </fieldset>
+
+      <!-- Notification Rules -->
+      <fieldset class="sub-fieldset">
+        <legend>Notification Settings</legend>
+        <div class="form-grid">
+          <div class="field">
+            <label for="job-notify-on">When to Notify</label>
+            <select id="job-notify-on">
+              <option value="match">When condition matches</option>
+              <option value="always">Every run</option>
+              <option value="change">Only when match state changes</option>
+              <option value="error">Only on error / blocked</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="job-cooldown">Cooldown (minutes) <span class="hint">(0 = no cooldown)</span></label>
+            <input type="number" id="job-cooldown" min="0" max="43200" value="60">
+          </div>
+          <div class="field span-2 checkbox-row">
+            <label><input type="checkbox" id="job-notify-error"> Also notify if check errors or gets blocked (e.g. HTTP 403)</label>
+            <label><input type="checkbox" id="job-enabled" checked> Job Enabled</label>
+          </div>
+          <div class="field span-2">
+            <span class="label-text">Channels <span class="hint">(leave unchecked to use all enabled default channels)</span></span>
+            <div id="job-channels-list" class="checkbox-grid"></div>
+          </div>
+          <div class="field span-2">
+            <label for="job-msg-title">Notification Title</label>
+            <input type="text" id="job-msg-title" value="Cron Alert: {{job_name}}">
+          </div>
+          <div class="field span-2">
+            <label for="job-msg-template">Notification Body <span class="hint">(placeholders: {{job_name}}, {{summary}}, {{target}}, {{status}}, {{timestamp}})</span></label>
+            <textarea id="job-msg-template" rows="3">{{summary}}
+Target: {{target}}
+Checked at: {{timestamp}}</textarea>
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-job">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="btn-save-job">Save Job</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- CHANNEL MODAL -->
+  <dialog id="channel-dialog" aria-labelledby="channel-dialog-title" closedby="closerequest">
+    <div class="dialog-header">
+      <h1 id="channel-dialog-title">Add Notification Channel / HA Action</h1>
+      <button type="button" class="icon-btn" id="btn-close-channel-dialog" aria-label="Close dialog">&times;</button>
+    </div>
+    <form id="channel-form" novalidate>
+      <input type="hidden" id="channel-id">
+      <div class="form-grid">
+        <div class="field span-2">
+          <label for="channel-name">Channel Name *</label>
+          <input type="text" id="channel-name" required placeholder="e.g. Vamsi iPhone Push" data-error="ch-name-err" autofocus>
+          <span id="ch-name-err" class="error-msg">Enter a channel name.</span>
+        </div>
+        <div class="field span-2">
+          <label for="channel-type">Provider *</label>
+          <select id="channel-type" required>
+            <option value="ha_notify">Home Assistant Notify Service (notify.*)</option>
+            <option value="ha_persistent">Home Assistant Persistent Notification</option>
+            <option value="ha_service">Home Assistant Service Call (any script/light/tts)</option>
+            <option value="ha_event">Home Assistant Custom Event</option>
+            <option value="webhook">Webhook (JSON POST)</option>
+            <option value="ntfy">ntfy.sh / Self-hosted ntfy</option>
+            <option value="discord">Discord Webhook</option>
+            <option value="slack">Slack Webhook</option>
+            <option value="telegram">Telegram Bot</option>
+          </select>
+        </div>
+        <div class="field span-2" id="ch-dynamic-fields"></div>
+        <div class="field span-2 checkbox-row">
+          <label><input type="checkbox" id="channel-enabled" checked> Enabled</label>
+          <label><input type="checkbox" id="channel-default" checked> Use as default channel</label>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-channel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Channel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- TEMPLATES MODAL -->
+  <dialog id="templates-dialog" aria-labelledby="templates-dialog-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="templates-dialog-title">Starter Cron Templates</h1>
+      <button type="button" class="icon-btn" id="btn-close-templates" aria-label="Close dialog">&times;</button>
+    </div>
+    <div id="templates-list" class="templates-list"></div>
+  </dialog>
+
+  <!-- JOB HISTORY & HA TRIGGERS MODAL -->
+  <dialog id="history-dialog" aria-labelledby="history-dialog-title" closedby="any">
+    <div class="dialog-header">
+      <h1 id="history-dialog-title">Job Logs &amp; HA Triggers</h1>
+      <button type="button" class="icon-btn" id="btn-close-history" aria-label="Close dialog">&times;</button>
+    </div>
+    <div id="history-content" class="history-list"></div>
+  </dialog>
+
+  <p class="visually-hidden">Screen reader announcements</p>
+  <div id="aria-announcer" class="visually-hidden" aria-live="polite"></div>
+  <div id="toast-region" role="region" aria-label="Notifications"></div>
+
+  <script src="static/app.js"></script>
+</body>
+</html>

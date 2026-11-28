@@ -1,0 +1,799 @@
+"""Async cron scheduler engine and job executors (HTTP, Playwright SSR, API, Python/Bash Code, Reminders)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+import httpx
+from bs4 import BeautifulSoup
+
+from app.cron_utils import CronSchedule, get_tz
+from app.db import SchedulerDB
+from app.notifiers import (
+    NotificationDispatcher,
+    fire_ha_job_event,
+    publish_ha_job_state,
+    render_template,
+)
+
+logger = logging.getLogger("scheduler.engine")
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (compatible; HAOS-Cron-Scheduler/1.1; +https://www.home-assistant.io)"
+)
+
+CLOUDFLARE_SIGNATURES = (
+    "attention required! | cloudflare",
+    "cf-error-details",
+    "just a moment...",
+    "checking your browser before accessing",
+    "challenges.cloudflare.com",
+    "please enable cookies",
+)
+
+
+@dataclass
+class ExecutionResult:
+    status: str  # "matched" | "ok" | "error" | "blocked"
+    matched: bool
+    summary: str
+    output_excerpt: str = ""
+    error: str = ""
+    content_hash: Optional[str] = None
+    target: str = ""
+    custom_title: Optional[str] = None
+    custom_message: Optional[str] = None
+
+
+def playwright_available() -> bool:
+    """Return True if Playwright Python bindings are importable."""
+    try:
+        import playwright.async_api  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def is_antibot_response(status_code: int, headers: Mapping[str, str], body: str) -> Tuple[bool, str]:
+    """Detect Cloudflare or CAPTCHA/bot-challenge gates without attempting to bypass them."""
+    lowered = body[:8000].lower()
+    cf_mitigated = str(headers.get("cf-mitigated", "")).lower()
+    if cf_mitigated == "challenge":
+        return True, f"HTTP {status_code}: blocked by Cloudflare challenge (cf-mitigated)"
+    if status_code in (403, 429, 503):
+        for sig in CLOUDFLARE_SIGNATURES:
+            if sig in lowered:
+                return True, f"HTTP {status_code}: target site returned an anti-bot/Cloudflare challenge page"
+    return False, ""
+
+
+def extract_json_path(data: Any, path: str) -> Any:
+    """Resolve a dot/index path like 'data.shows.0.available' or 'items.length'."""
+    if not path:
+        return data
+    current = data
+    for raw_part in path.split("."):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if part == "length" and isinstance(current, (list, dict, str)):
+            current = len(current)
+            continue
+        if isinstance(current, list):
+            try:
+                idx = int(part)
+                current = current[idx]
+            except (ValueError, IndexError):
+                return None
+        elif isinstance(current, dict):
+            current = current.get(part)
+        else:
+            return None
+    return current
+
+
+def _split_keywords(raw: str) -> List[str]:
+    return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+
+def _evaluate_text_condition(
+    text: str,
+    status_code: int,
+    match_mode: str,
+    match_value: str,
+    case_sensitive: bool,
+    prev_hash: Optional[str],
+) -> Tuple[bool, str, str]:
+    """Evaluate webpage/text conditions uniformly. Returns (matched, summary, content_hash)."""
+    content_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    haystack = text if case_sensitive else text.lower()
+    mode = (match_mode or "contains_all").lower()
+
+    if mode == "status_code":
+        expected = int(match_value or 200)
+        matched = status_code == expected
+        return matched, f"HTTP {status_code} ({'matched' if matched else f'expected {expected}'})", content_hash
+
+    if mode == "content_changed":
+        if prev_hash is None:
+            return False, f"HTTP {status_code}: baseline snapshot captured ({content_hash})", content_hash
+        matched = content_hash != prev_hash
+        return matched, (
+            f"HTTP {status_code}: content changed ({prev_hash} -> {content_hash})"
+            if matched
+            else f"HTTP {status_code}: no content change"
+        ), content_hash
+
+    if mode == "regex":
+        flags = 0 if case_sensitive else re.IGNORECASE
+        found = re.search(match_value or "", text, flags)
+        matched = found is not None
+        detail = f"matched '{found.group(0)[:80]}'" if found else f"regex /{match_value}/ not found"
+        return matched, f"HTTP {status_code}: {detail}", content_hash
+
+    keywords = _split_keywords(match_value)
+    if not keywords:
+        matched = 200 <= status_code < 400
+        return matched, f"HTTP {status_code} (no keyword filter)", content_hash
+
+    needles = keywords if case_sensitive else [k.lower() for k in keywords]
+    present = [orig for orig, n in zip(keywords, needles) if n in haystack]
+    missing = [orig for orig, n in zip(keywords, needles) if n not in haystack]
+
+    if mode == "contains_any":
+        matched = len(present) > 0
+        summary = f"HTTP {status_code}: found [{', '.join(present)}]" if matched else f"HTTP {status_code}: none of [{', '.join(keywords)}] found"
+        return matched, summary, content_hash
+
+    if mode == "not_contains":
+        matched = len(present) == 0
+        summary = f"HTTP {status_code}: keyword(s) absent" if matched else f"HTTP {status_code}: still contains [{', '.join(present)}]"
+        return matched, summary, content_hash
+
+    matched = len(missing) == 0
+    summary = (
+        f"HTTP {status_code}: all keywords matched [{', '.join(present)}]"
+        if matched
+        else f"HTTP {status_code}: missing [{', '.join(missing)}]"
+    )
+    return matched, summary, content_hash
+
+
+def _evaluate_api_condition(
+    extracted: Any,
+    status_code: int,
+    match_mode: str,
+    match_value: str,
+    case_sensitive: bool,
+    prev_hash: Optional[str],
+) -> Tuple[bool, str, str]:
+    serialized = json.dumps(extracted, sort_keys=True, default=str)
+    content_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+    mode = (match_mode or "truthy").lower()
+
+    if mode == "content_changed":
+        if prev_hash is None:
+            return False, f"API {status_code}: baseline captured ({content_hash})", content_hash
+        matched = content_hash != prev_hash
+        return matched, f"API {status_code}: {'value changed' if matched else 'unchanged'}", content_hash
+
+    if mode == "truthy":
+        matched = bool(extracted)
+        return matched, f"API {status_code}: value={str(extracted)[:120]} ({'truthy' if matched else 'falsy'})", content_hash
+
+    if mode == "equals":
+        matched = str(extracted) == str(match_value)
+        return matched, f"API {status_code}: {extracted!r} == {match_value!r} -> {matched}", content_hash
+
+    if mode == "not_equals":
+        matched = str(extracted) != str(match_value)
+        return matched, f"API {status_code}: {extracted!r} != {match_value!r} -> {matched}", content_hash
+
+    if mode in ("gt", "lt", "len_gt"):
+        try:
+            num = len(extracted) if mode == "len_gt" else float(extracted)
+            threshold = float(match_value or 0)
+            matched = num < threshold if mode == "lt" else num > threshold
+            return matched, f"API {status_code}: {num} vs {threshold} -> {matched}", content_hash
+        except (TypeError, ValueError):
+            return False, f"API {status_code}: non-numeric value {extracted!r}", content_hash
+
+    if mode == "regex":
+        flags = 0 if case_sensitive else re.IGNORECASE
+        matched = re.search(match_value or "", serialized, flags) is not None
+        return matched, f"API {status_code}: regex {'matched' if matched else 'not matched'}", content_hash
+
+    text = str(extracted)
+    matched = (match_value in text) if case_sensitive else (match_value.lower() in text.lower())
+    return matched, f"API {status_code}: contains '{match_value}' -> {matched}", content_hash
+
+
+def _parse_script_json_output(stdout: str) -> Optional[Dict[str, Any]]:
+    """If a script prints JSON with a 'matched' boolean (full stdout or last line), parse it."""
+    stripped = (stdout or "").strip()
+    if not stripped:
+        return None
+    for candidate in (stripped, stripped.splitlines()[-1].strip()):
+        if not candidate.startswith("{"):
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict) and "matched" in obj:
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+class JobExecutor:
+    """Executes individual cron jobs, updates HA entities/events, and dispatches notifications."""
+
+    def __init__(self, db: SchedulerDB, dispatcher: NotificationDispatcher):
+        self.db = db
+        self.dispatcher = dispatcher
+
+    async def execute_job(self, job: Dict[str, Any], force_notify_test: bool = False) -> Dict[str, Any]:
+        started_dt = datetime.now(timezone.utc)
+        started_iso = started_dt.isoformat()
+        t0 = time.monotonic()
+
+        result = await self._run_by_type(job)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        finished_dt = datetime.now(timezone.utc)
+        finished_iso = finished_dt.isoformat()
+
+        should_notify = self._should_notify(job, result, finished_dt, force_notify_test)
+        notified = False
+        if should_notify:
+            notified = await self._dispatch_notifications(job, result, finished_iso)
+
+        # Publish Home Assistant native entity states & event trigger (non-blocking best-effort)
+        await publish_ha_job_state(
+            job=job,
+            status=result.status,
+            matched=result.matched,
+            summary=result.summary,
+            target=result.target,
+            excerpt=result.output_excerpt,
+            timestamp=finished_iso,
+        )
+        if result.matched or (result.status in ("error", "blocked") and job.get("notify_on_error")) or force_notify_test:
+            await fire_ha_job_event(
+                job=job,
+                event_name=job.get("ha_event_name") or "cron_scheduler_triggered",
+                event_data={
+                    "job_id": job["id"],
+                    "job_name": job["name"],
+                    "job_slug": job["slug"],
+                    "job_type": job["job_type"],
+                    "status": result.status,
+                    "matched": result.matched,
+                    "notified": notified,
+                    "summary": result.summary,
+                    "target": result.target,
+                    "excerpt": result.output_excerpt[:500],
+                    "timestamp": finished_iso,
+                },
+            )
+
+        next_run_iso: Optional[str] = None
+        if job.get("enabled"):
+            try:
+                sched = CronSchedule.parse(job["cron_expr"])
+                next_run_iso = (
+                    sched.next_run_after(finished_dt, job.get("timezone") or "UTC")
+                    .astimezone(timezone.utc)
+                    .isoformat()
+                )
+            except Exception:
+                next_run_iso = None
+
+        return self.db.record_job_execution(
+            job_id=job["id"],
+            started_at=started_iso,
+            finished_at=finished_iso,
+            duration_ms=duration_ms,
+            status=result.status,
+            matched=result.matched,
+            notified=notified,
+            summary=result.summary,
+            output_excerpt=result.output_excerpt,
+            error=result.error,
+            next_run_at=next_run_iso,
+            last_hash=result.content_hash,
+        )
+
+    async def _run_by_type(self, job: Dict[str, Any]) -> ExecutionResult:
+        jtype = job.get("job_type", "http")
+        if jtype == "http":
+            return await self._run_http(job)
+        if jtype == "api":
+            return await self._run_api(job)
+        if jtype == "command":
+            return await self._run_command(job)
+        if jtype == "reminder":
+            return self._run_reminder(job)
+        return ExecutionResult(
+            status="error",
+            matched=False,
+            summary=f"Unknown job_type: {jtype}",
+            error=f"Unknown job_type: {jtype}",
+        )
+
+    async def _fetch_httpx(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        url = (cfg.get("url") or "").strip()
+        if not url:
+            raise ValueError("URL is required")
+        method = (cfg.get("method") or "GET").upper()
+        timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25"))
+        headers: Dict[str, str] = {"User-Agent": DEFAULT_USER_AGENT}
+        if isinstance(cfg.get("headers"), dict):
+            headers.update({str(k): str(v) for k, v in cfg["headers"].items()})
+
+        body = cfg.get("body")
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await client.request(method, url, headers=headers, content=body if body else None)
+            return resp.status_code, resp.headers, resp.text
+
+    async def _fetch_playwright(self, cfg: Dict[str, Any]) -> Tuple[int, Mapping[str, str], str]:
+        """Render a JS/SSR webpage using standard Playwright Chromium (no anti-bot bypasses)."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise RuntimeError(
+                "Playwright is not installed in this environment. Run inside the HAOS add-on container or install playwright."
+            ) from exc
+
+        url = (cfg.get("url") or "").strip()
+        if not url:
+            raise ValueError("URL is required")
+        timeout_ms = int(float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_REQUEST_TIMEOUT", "25")) * 1000)
+        wait_selector = (cfg.get("wait_for_selector") or "").strip()
+        wait_ms = int(cfg.get("wait_ms") or 1500)
+        exec_path = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") or None
+
+        async with async_playwright() as p:
+            launch_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+            if exec_path and os.path.exists(exec_path):
+                launch_kwargs["executable_path"] = exec_path
+            browser = await p.chromium.launch(**launch_kwargs)
+            try:
+                context_kwargs: Dict[str, Any] = {}
+                if isinstance(cfg.get("headers"), dict):
+                    context_kwargs["extra_http_headers"] = {str(k): str(v) for k, v in cfg["headers"].items()}
+                ctx = await browser.new_context(**context_kwargs)
+                page = await ctx.new_page()
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
+                except Exception:
+                    pass
+                if wait_selector:
+                    await page.wait_for_selector(wait_selector, timeout=min(timeout_ms, 10000))
+                elif wait_ms > 0:
+                    await page.wait_for_timeout(min(wait_ms, 10000))
+                content = await page.content()
+                status_code = response.status if response else 200
+                resp_headers = response.headers if response else {}
+                return status_code, resp_headers, content
+            finally:
+                await browser.close()
+
+    async def _run_http(self, job: Dict[str, Any]) -> ExecutionResult:
+        cfg = job.get("config") or {}
+        url = (cfg.get("url") or "").strip()
+        use_js = bool(cfg.get("render_js", False))
+        try:
+            if use_js:
+                status_code, headers, raw_text = await self._fetch_playwright(cfg)
+            else:
+                status_code, headers, raw_text = await self._fetch_httpx(cfg)
+
+            blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
+            if blocked:
+                return ExecutionResult(
+                    status="blocked",
+                    matched=False,
+                    summary=block_reason,
+                    output_excerpt=raw_text[:1000],
+                    error=block_reason,
+                    target=url,
+                )
+
+            css_selector = (cfg.get("css_selector") or "").strip()
+            ctype = str(headers.get("content-type", "")).lower()
+            if css_selector:
+                soup = BeautifulSoup(raw_text, "lxml")
+                selected = soup.select(css_selector)
+                extracted_text = "\n".join(el.get_text(" ", strip=True) for el in selected)
+            elif use_js or "html" in ctype or "<html" in raw_text[:500].lower():
+                soup = BeautifulSoup(raw_text, "lxml")
+                extracted_text = soup.get_text(" ", strip=True)
+            else:
+                extracted_text = raw_text
+
+            matched, summary, content_hash = _evaluate_text_condition(
+                text=extracted_text,
+                status_code=status_code,
+                match_mode=cfg.get("match_mode", "contains_all"),
+                match_value=cfg.get("match_value", ""),
+                case_sensitive=bool(cfg.get("case_sensitive", False)),
+                prev_hash=job.get("last_hash"),
+            )
+            prefix = "[JS] " if use_js else ""
+            return ExecutionResult(
+                status="matched" if matched else "ok",
+                matched=matched,
+                summary=f"{prefix}{summary}",
+                output_excerpt=extracted_text[:2000],
+                content_hash=content_hash,
+                target=url,
+            )
+        except Exception as exc:
+            return ExecutionResult(
+                status="error",
+                matched=False,
+                summary=f"HTTP check failed: {exc}",
+                error=str(exc),
+                target=url,
+            )
+
+    async def _run_api(self, job: Dict[str, Any]) -> ExecutionResult:
+        cfg = job.get("config") or {}
+        url = (cfg.get("url") or "").strip()
+        try:
+            status_code, headers, raw_text = await self._fetch_httpx(cfg)
+            blocked, block_reason = is_antibot_response(status_code, headers, raw_text)
+            if blocked:
+                return ExecutionResult(
+                    status="blocked",
+                    matched=False,
+                    summary=block_reason,
+                    output_excerpt=raw_text[:1000],
+                    error=block_reason,
+                    target=url,
+                )
+            data = json.loads(raw_text)
+            extracted = extract_json_path(data, (cfg.get("json_path") or "").strip())
+            matched, summary, content_hash = _evaluate_api_condition(
+                extracted=extracted,
+                status_code=status_code,
+                match_mode=cfg.get("match_mode", "truthy"),
+                match_value=str(cfg.get("match_value", "")),
+                case_sensitive=bool(cfg.get("case_sensitive", False)),
+                prev_hash=job.get("last_hash"),
+            )
+            return ExecutionResult(
+                status="matched" if matched else "ok",
+                matched=matched,
+                summary=summary,
+                output_excerpt=json.dumps(extracted, indent=2, default=str)[:2000],
+                content_hash=content_hash,
+                target=url,
+            )
+        except Exception as exc:
+            return ExecutionResult(
+                status="error",
+                matched=False,
+                summary=f"API check failed: {exc}",
+                error=str(exc),
+                target=url,
+            )
+
+    async def _run_command(self, job: Dict[str, Any]) -> ExecutionResult:
+        cfg = job.get("config") or {}
+        runtime = (cfg.get("runtime") or "shell").lower()
+        script_body = (cfg.get("script") or cfg.get("command") or "").strip()
+        if not script_body:
+            return ExecutionResult(status="error", matched=False, summary="Code/command cannot be empty", error="Empty command")
+
+        timeout = float(cfg.get("timeout_seconds") or os.environ.get("SCHEDULER_COMMAND_TIMEOUT", "60"))
+        env = {
+            **os.environ,
+            "SCHEDULER_JOB_ID": job["id"],
+            "SCHEDULER_JOB_NAME": job["name"],
+            "SCHEDULER_JOB_SLUG": job["slug"],
+            "SCHEDULER_PREV_HASH": job.get("last_hash") or "",
+        }
+        temp_path: Optional[str] = None
+        try:
+            if runtime == "python":
+                with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+                    tf.write(script_body)
+                    temp_path = tf.name
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    temp_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                target_label = "inline python3"
+            elif runtime == "bash":
+                with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
+                    tf.write(script_body)
+                    temp_path = tf.name
+                proc = await asyncio.create_subprocess_exec(
+                    "bash",
+                    temp_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                target_label = "inline bash"
+            else:
+                proc = await asyncio.create_subprocess_shell(
+                    script_body,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                target_label = script_body[:120]
+
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                return ExecutionResult(
+                    status="error",
+                    matched=False,
+                    summary=f"Code timed out after {int(timeout)}s",
+                    error=f"Timeout after {int(timeout)}s",
+                    target=target_label,
+                )
+
+            stdout = stdout_b.decode("utf-8", errors="replace").strip()
+            stderr = stderr_b.decode("utf-8", errors="replace").strip()
+            combined = stdout if not stderr else f"{stdout}\n[stderr] {stderr}".strip()
+            content_hash = hashlib.sha256(stdout.encode("utf-8")).hexdigest()[:16]
+            rc = proc.returncode or 0
+
+            # Support structured JSON contract from any Python/Bash script
+            parsed_json = _parse_script_json_output(stdout) if rc == 0 else None
+            if parsed_json is not None:
+                matched = bool(parsed_json.get("matched"))
+                summary = str(parsed_json.get("summary") or f"Script returned matched={matched}")
+                return ExecutionResult(
+                    status="matched" if matched else "ok",
+                    matched=matched,
+                    summary=summary,
+                    output_excerpt=combined[:2000],
+                    content_hash=content_hash,
+                    target=str(parsed_json.get("target") or target_label),
+                    custom_title=parsed_json.get("title"),
+                    custom_message=parsed_json.get("message"),
+                )
+
+            mode = (cfg.get("match_mode") or "exit_zero").lower()
+            match_val = str(cfg.get("match_value") or "")
+            if mode == "exit_nonzero":
+                matched = rc != 0
+                summary = f"Exit code {rc}"
+            elif mode == "stdout_contains":
+                matched = match_val in stdout
+                summary = f"Exit {rc}: stdout {'contains' if matched else 'missing'} '{match_val}'"
+            elif mode == "stdout_regex":
+                matched = re.search(match_val, stdout) is not None
+                summary = f"Exit {rc}: regex {'matched' if matched else 'not matched'}"
+            elif mode == "output_changed":
+                prev = job.get("last_hash")
+                matched = prev is not None and prev != content_hash
+                summary = f"Exit {rc}: {'output changed' if matched else 'output unchanged'}"
+            else:
+                matched = rc == 0
+                summary = f"Exit code {rc}"
+
+            return ExecutionResult(
+                status="matched" if matched else ("error" if rc != 0 and mode == "exit_zero" else "ok"),
+                matched=matched,
+                summary=summary,
+                output_excerpt=combined[:2000],
+                error=stderr[:1000] if rc != 0 else "",
+                content_hash=content_hash,
+                target=target_label,
+            )
+        except Exception as exc:
+            return ExecutionResult(status="error", matched=False, summary=f"Code execution failed: {exc}", error=str(exc))
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _run_reminder(job: Dict[str, Any]) -> ExecutionResult:
+        cfg = job.get("config") or {}
+        msg = (cfg.get("reminder_message") or job.get("description") or f"Scheduled reminder: {job['name']}").strip()
+        return ExecutionResult(
+            status="matched",
+            matched=True,
+            summary=msg,
+            output_excerpt=msg,
+            target="Home Assistant Reminder",
+        )
+
+    @staticmethod
+    def _should_notify(
+        job: Dict[str, Any], result: ExecutionResult, now: datetime, force_test: bool
+    ) -> bool:
+        if force_test:
+            return True
+
+        notify_on = job.get("notify_on", "match")
+        is_err = result.status in ("error", "blocked")
+
+        if is_err:
+            if notify_on == "error" or job.get("notify_on_error"):
+                pass
+            else:
+                return False
+        else:
+            if notify_on == "error":
+                return False
+            if notify_on == "match" and not result.matched:
+                return False
+            if notify_on == "change":
+                prev_matched = job.get("last_matched")
+                if prev_matched is not None and bool(prev_matched) == bool(result.matched) and result.status != "matched":
+                    return False
+                if not result.matched and prev_matched is None:
+                    return False
+
+        cooldown = int(job.get("cooldown_minutes") or 0)
+        last_notified = job.get("last_notified_at")
+        if cooldown > 0 and last_notified and not is_err:
+            try:
+                last_dt = datetime.fromisoformat(last_notified)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if now - last_dt < timedelta(minutes=cooldown):
+                    return False
+            except ValueError:
+                pass
+        return True
+
+    async def _dispatch_notifications(
+        self, job: Dict[str, Any], result: ExecutionResult, timestamp: str
+    ) -> bool:
+        channels = self.db.list_channels()
+        explicit_ids = set(job.get("channel_ids") or [])
+        if explicit_ids:
+            targets = [c for c in channels if c["enabled"] and c["id"] in explicit_ids]
+        else:
+            targets = [c for c in channels if c["enabled"] and c["is_default"]]
+
+        if not targets:
+            logger.warning("Job %s triggered notification but no enabled channels matched", job["name"])
+            return False
+
+        context = {
+            "job_id": job["id"],
+            "job_name": job["name"],
+            "job_slug": job["slug"],
+            "status": result.status,
+            "matched": result.matched,
+            "summary": result.summary,
+            "target": result.target,
+            "excerpt": result.output_excerpt[:300],
+            "error": result.error,
+            "timestamp": timestamp,
+        }
+        title = result.custom_title or render_template(job.get("message_title") or "Cron Alert: {{job_name}}", context)
+        message = result.custom_message or render_template(job.get("message_template") or "{{summary}}", context)
+
+        any_sent = False
+        for ch in targets:
+            ok, detail = await self.dispatcher.send_to_channel(ch, title, message, context)
+            if ok:
+                any_sent = True
+            else:
+                logger.warning("Failed notifying via %s: %s", ch["name"], detail)
+        return any_sent
+
+
+class SchedulerEngine:
+    """Async loop that evaluates cron schedules and dispatches due jobs."""
+
+    def __init__(self, db: SchedulerDB, executor: JobExecutor):
+        self.db = db
+        self.executor = executor
+        self._task: Optional[asyncio.Task[None]] = None
+        self._stop_event = asyncio.Event()
+        self._in_flight: set[str] = set()
+        self._last_minute_key: Dict[str, str] = {}
+
+    async def start(self) -> None:
+        if self._task is not None:
+            return
+        self._stop_event.clear()
+        self._refresh_next_runs()
+        self._task = asyncio.create_task(self._loop(), name="cron-scheduler-loop")
+        logger.info("Scheduler engine started")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        logger.info("Scheduler engine stopped")
+
+    def _refresh_next_runs(self) -> None:
+        now = datetime.now(timezone.utc)
+        for job in self.db.list_jobs():
+            if not job["enabled"]:
+                continue
+            try:
+                sched = CronSchedule.parse(job["cron_expr"])
+                nxt = sched.next_run_after(now, job.get("timezone") or "UTC").astimezone(timezone.utc).isoformat()
+                with self.db._lock, self.db._connect() as conn:  # noqa: SLF001
+                    conn.execute("UPDATE jobs SET next_run_at = ? WHERE id = ?", (nxt, job["id"]))
+            except Exception as exc:
+                logger.warning("Invalid cron for job %s: %s", job["id"], exc)
+
+    async def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self._tick()
+            except Exception:
+                logger.exception("Unhandled error in scheduler tick")
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _tick(self) -> None:
+        now_utc = datetime.now(timezone.utc)
+        for job in self.db.list_jobs():
+            if not job["enabled"] or job["id"] in self._in_flight:
+                continue
+            try:
+                sched = CronSchedule.parse(job["cron_expr"])
+                tz_name = job.get("timezone") or "UTC"
+                local_now = now_utc.astimezone(get_tz(tz_name))
+                minute_key = local_now.strftime("%Y-%m-%d %H:%M")
+                if self._last_minute_key.get(job["id"]) == minute_key:
+                    continue
+                if sched.matches(local_now):
+                    self._last_minute_key[job["id"]] = minute_key
+                    self._spawn_job(job)
+            except Exception as exc:
+                logger.warning("Skipping job %s in tick: %s", job.get("id"), exc)
+
+    def _spawn_job(self, job: Dict[str, Any]) -> None:
+        job_id = job["id"]
+        self._in_flight.add(job_id)
+
+        async def _runner() -> None:
+            try:
+                await self.executor.execute_job(job)
+            finally:
+                self._in_flight.discard(job_id)
+
+        asyncio.create_task(_runner(), name=f"job-{job_id}")
+
+    async def run_job_now(self, job_id: str, force_notify: bool = False) -> Optional[Dict[str, Any]]:
+        job = self.db.get_job(job_id)
+        if not job:
+            return None
+        return await self.executor.execute_job(job, force_notify_test=force_notify)

@@ -1,0 +1,841 @@
+/* Cron Scheduler & Notifier Web UI (Home Assistant Ingress compatible) */
+
+const baseHref = window.location.href.split("#")[0].split("?")[0];
+const BASE_URL = baseHref.endsWith("/") ? baseHref : `${baseHref}/`;
+const apiUrl = (path) => new URL(`api/${path.replace(/^\/+/, "")}`, BASE_URL).href;
+
+if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
+  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+}
+
+if (!("closedBy" in HTMLDialogElement.prototype)) {
+  const isOutside = (e, dialog) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e, dialog); });
+    dialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && isOutside(e, dialog)) dialog.close();
+    });
+  }
+}
+
+const state = {
+  health: null,
+  jobs: [],
+  channels: [],
+  runs: [],
+  templates: [],
+};
+
+const ErrorSync = (() => {
+  const announcer = document.getElementById("aria-announcer");
+  const flagged = new WeakSet();
+  const announced = new WeakSet();
+  let timer;
+
+  const linkError = (el, shown) => {
+    const errorId = el.dataset?.error;
+    if (!errorId) return;
+    const ids = (el.getAttribute("aria-describedby") || "")
+      .split(/\s+/)
+      .filter((id) => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) el.setAttribute("aria-describedby", ids.join(" "));
+    else el.removeAttribute("aria-describedby");
+  };
+
+  const sync = (el, announce = false, forceShow = false) => {
+    if (!el?.matches?.("input, select, textarea")) return;
+    const supportsUserInvalid = CSS.supports("selector(:user-invalid)");
+    const invalid = (supportsUserInvalid && !forceShow)
+      ? el.matches(":user-invalid")
+      : !el.validity.valid;
+    if (!supportsUserInvalid || forceShow) {
+      el.classList.toggle("user-invalid-fallback", invalid);
+    }
+    if (invalid) {
+      el.setAttribute("aria-invalid", "true");
+      linkError(el, true);
+      flagged.add(el);
+      if (announce && !announced.has(el)) {
+        const errEl = document.getElementById(el.dataset.error || "");
+        if (errEl && announcer) {
+          clearTimeout(timer);
+          timer = setTimeout(() => { announcer.textContent = errEl.textContent.trim(); }, 350);
+        }
+        announced.add(el);
+      }
+    } else if (flagged.has(el) || el.getAttribute("aria-invalid") !== "true") {
+      el.setAttribute("aria-invalid", "false");
+      linkError(el, false);
+      flagged.delete(el);
+      announced.delete(el);
+    }
+  };
+
+  const init = (root = document) => {
+    root.querySelectorAll("input, select, textarea").forEach((el) => el.setAttribute("aria-invalid", "false"));
+    root.addEventListener("blur", (e) => sync(e.target, true), true);
+    root.addEventListener("input", (e) => {
+      if (e.target.getAttribute?.("aria-invalid") === "true") sync(e.target);
+    });
+    root.addEventListener("change", (e) => sync(e.target, true), true);
+    root.addEventListener("invalid", (e) => {
+      announced.add(e.target);
+      sync(e.target, false, true);
+    }, true);
+  };
+
+  const resetForm = (form) => {
+    for (const el of form.elements) {
+      if (!el.matches?.("input, select, textarea")) continue;
+      el.setAttribute("aria-invalid", "false");
+      el.classList.remove("user-invalid-fallback");
+      linkError(el, false);
+      flagged.delete(el);
+      announced.delete(el);
+    }
+  };
+
+  return { init, resetForm, sync };
+})();
+
+function showToast(message, variant = "ok", timeoutMs = 4500) {
+  if (document.querySelector("dialog[open]")) {
+    const announcer = document.getElementById("aria-announcer");
+    if (announcer) announcer.textContent = message;
+    return;
+  }
+  const region = document.getElementById("toast-region");
+  const toast = document.createElement("div");
+  toast.className = `toast toast-${variant}`;
+  toast.setAttribute("popover", "manual");
+
+  const text = document.createElement("span");
+  text.textContent = message;
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "icon-btn";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.textContent = "×";
+
+  const removeToast = () => {
+    try { toast.hidePopover?.(); } catch {}
+    toast.remove();
+  };
+  closeBtn.addEventListener("click", removeToast);
+
+  toast.append(text, closeBtn);
+  region.append(toast);
+  try { toast.showPopover?.(); } catch {}
+
+  if ("ariaNotify" in document) {
+    try { document.ariaNotify(message); } catch {}
+  } else {
+    const announcer = document.getElementById("aria-announcer");
+    if (announcer) announcer.textContent = message;
+  }
+
+  let timer = setTimeout(removeToast, timeoutMs);
+  toast.addEventListener("focusin", () => clearTimeout(timer));
+  toast.addEventListener("focusout", () => { timer = setTimeout(removeToast, 2500); });
+}
+
+async function apiFetch(path, options = {}) {
+  const resp = await fetch(apiUrl(path), {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  const text = await resp.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!resp.ok) {
+    const detail = data?.detail || resp.statusText || "Request failed";
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+function fmtDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+}
+
+function statusPill(status) {
+  if (status === "matched") return `<span class="pill pill-ok">Matched</span>`;
+  if (status === "ok") return `<span class="pill pill-muted">Checked (No match)</span>`;
+  if (status === "blocked") return `<span class="pill pill-warn">Blocked (Anti-bot)</span>`;
+  if (status === "error") return `<span class="pill pill-err">Error</span>`;
+  return `<span class="pill pill-muted">${escapeHtml(status || "Never run")}</span>`;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function renderStats() {
+  document.getElementById("stat-total-jobs").textContent = String(state.jobs.length);
+  document.getElementById("stat-active-jobs").textContent = String(state.jobs.filter((j) => j.enabled).length);
+  document.getElementById("stat-channels").textContent = String(state.channels.filter((c) => c.enabled).length);
+  document.getElementById("stat-notified").textContent = String(state.runs.filter((r) => r.notified).length);
+
+  const pill = document.getElementById("ha-status-pill");
+  const pw = state.health?.playwright_available ? "Playwright Ready" : "HTTP Only";
+  if (state.health?.supervisor_connected) {
+    pill.textContent = `HA Connected • ${pw} • ${state.health.timezone}`;
+    pill.className = "pill pill-ok";
+  } else {
+    pill.textContent = `Standalone • ${pw} • ${state.health?.timezone || "UTC"}`;
+    pill.className = "pill pill-muted";
+  }
+}
+
+function renderJobs() {
+  const tbody = document.getElementById("jobs-tbody");
+  const empty = document.getElementById("jobs-empty");
+  const wrap = document.getElementById("jobs-table-wrap");
+
+  if (!state.jobs.length) {
+    empty.hidden = false;
+    wrap.hidden = true;
+    tbody.innerHTML = "";
+    return;
+  }
+  empty.hidden = true;
+  wrap.hidden = false;
+
+  tbody.innerHTML = state.jobs.map((job) => {
+    const cfg = job.config || {};
+    const target = cfg.url || cfg.script || cfg.command || cfg.reminder_message || "—";
+    const typeLabel = job.job_type === "http" && cfg.render_js
+      ? "HTTP + JS"
+      : (job.job_type === "command" ? `CODE (${(cfg.runtime || "shell").toUpperCase()})` : job.job_type.toUpperCase());
+
+    return `
+      <tr>
+        <th scope="row">
+          ${escapeHtml(job.name)}
+          <span class="cell-sub mono">${escapeHtml(job.ha_binary_sensor)}</span>
+          ${job.description ? `<span class="cell-sub">${escapeHtml(job.description)}</span>` : ""}
+        </th>
+        <td>
+          <span class="pill pill-muted">${escapeHtml(typeLabel)}</span>
+          <span class="cell-sub mono">${escapeHtml(String(target).slice(0, 90))}</span>
+        </td>
+        <td>
+          <span class="mono">${escapeHtml(job.cron_expr)}</span>
+          <span class="cell-sub">${escapeHtml(job.timezone)} &bull; Next: ${escapeHtml(fmtDate(job.next_run_at))}</span>
+        </td>
+        <td>
+          ${statusPill(job.last_status)}
+          <span class="cell-sub">${escapeHtml(job.last_summary || "Not run yet")}</span>
+        </td>
+        <td>
+          <button type="button" class="btn btn-sm ${job.enabled ? "btn-secondary" : "btn-ghost"}" data-action="toggle-job" data-id="${job.id}">
+            ${job.enabled ? "Enabled" : "Paused"}
+          </button>
+        </td>
+        <td>
+          <div class="action-row">
+            <button type="button" class="btn btn-sm btn-primary" data-action="run-job" data-id="${job.id}">Run</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="history-job" data-id="${job.id}">Logs / Triggers</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="edit-job" data-id="${job.id}">Edit</button>
+            <button type="button" class="btn btn-sm btn-danger" data-action="delete-job" data-id="${job.id}">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderChannels() {
+  const tbody = document.getElementById("channels-tbody");
+  tbody.innerHTML = state.channels.map((ch) => {
+    const cfg = ch.config || {};
+    const target = cfg.service || cfg.event_name || cfg.url || cfg.webhook_url || cfg.chat_id || "Persistent Notification";
+    return `
+      <tr>
+        <th scope="row">${escapeHtml(ch.name)}</th>
+        <td><span class="pill pill-muted">${escapeHtml(ch.channel_type)}</span></td>
+        <td class="mono">${escapeHtml(target)}</td>
+        <td>${ch.is_default ? "Default" : "Optional"}</td>
+        <td>${ch.enabled ? '<span class="pill pill-ok">Enabled</span>' : '<span class="pill pill-muted">Disabled</span>'}</td>
+        <td>
+          <div class="action-row">
+            <button type="button" class="btn btn-sm btn-secondary" data-action="test-channel" data-id="${ch.id}">Test</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="edit-channel" data-id="${ch.id}">Edit</button>
+            <button type="button" class="btn btn-sm btn-danger" data-action="delete-channel" data-id="${ch.id}">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderRuns() {
+  const tbody = document.getElementById("runs-tbody");
+  if (!state.runs.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">No job executions recorded yet.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.runs.map((run) => `
+    <tr>
+      <th scope="row">${escapeHtml(run.job_name || run.job_id)}</th>
+      <td>${escapeHtml(fmtDate(run.started_at))}</td>
+      <td>${statusPill(run.status)}</td>
+      <td>${run.notified ? '<span class="pill pill-ok">Sent</span>' : "No"}</td>
+      <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}</td>
+      <td>${run.duration_ms} ms</td>
+    </tr>
+  `).join("");
+}
+
+const WEB_MODES = {
+  http: [
+    ["contains_all", "Contains ALL keywords"],
+    ["contains_any", "Contains ANY keyword"],
+    ["not_contains", "Does NOT contain keyword"],
+    ["regex", "Matches Regex"],
+    ["status_code", "HTTP Status Code equals"],
+    ["content_changed", "Content Changed since last run"],
+  ],
+  api: [
+    ["truthy", "Extracted JSON value is truthy"],
+    ["equals", "Equals value"],
+    ["not_equals", "Not equals value"],
+    ["contains", "Contains text"],
+    ["regex", "Matches Regex"],
+    ["gt", "Number > value"],
+    ["lt", "Number < value"],
+    ["len_gt", "Array/Object length > value"],
+    ["content_changed", "Value Changed since last run"],
+  ],
+};
+
+function updateJobTypeFields(jobType, selectedMode = null) {
+  const fsWeb = document.getElementById("fs-web");
+  const fsCmd = document.getElementById("fs-command");
+  const fsRem = document.getElementById("fs-reminder");
+  const wrapCss = document.getElementById("wrap-css-selector");
+  const wrapJson = document.getElementById("wrap-json-path");
+  const wrapPlaywright = document.getElementById("wrap-playwright-opts");
+  const modeSelect = document.getElementById("job-web-mode");
+
+  fsWeb.hidden = !(jobType === "http" || jobType === "api");
+  fsCmd.hidden = jobType !== "command";
+  fsRem.hidden = jobType !== "reminder";
+
+  document.getElementById("job-url").required = (jobType === "http" || jobType === "api");
+  document.getElementById("job-command").required = (jobType === "command");
+  document.getElementById("job-reminder-msg").required = (jobType === "reminder");
+
+  if (jobType === "http" || jobType === "api") {
+    wrapCss.hidden = jobType !== "http";
+    wrapPlaywright.hidden = jobType !== "http";
+    wrapJson.hidden = jobType !== "api";
+    const opts = WEB_MODES[jobType];
+    modeSelect.innerHTML = opts.map(([val, label]) => `<option value="${val}">${label}</option>`).join("");
+    if (selectedMode) modeSelect.value = selectedMode;
+  }
+}
+
+function populateJobChannelsCheckboxes(selectedIds = []) {
+  const wrap = document.getElementById("job-channels-list");
+  if (!state.channels.length) {
+    wrap.innerHTML = `<span class="muted">No channels configured.</span>`;
+    return;
+  }
+  const selected = new Set(selectedIds);
+  wrap.innerHTML = state.channels.map((ch) => `
+    <label>
+      <input type="checkbox" name="job_channel_id" value="${ch.id}" ${selected.has(ch.id) ? "checked" : ""}>
+      ${escapeHtml(ch.name)} (${escapeHtml(ch.channel_type)})
+    </label>
+  `).join("");
+}
+
+function openJobDialog(job = null) {
+  const dialog = document.getElementById("job-dialog");
+  const form = document.getElementById("job-form");
+  form.reset();
+  ErrorSync.resetForm(form);
+  document.getElementById("cron-preview-box").hidden = true;
+
+  const isEdit = Boolean(job && job.id);
+  document.getElementById("job-dialog-title").textContent = isEdit ? "Edit Cron Job" : "New Cron Job";
+  document.getElementById("job-id").value = isEdit ? job.id : "";
+
+  const tz = job?.timezone || state.health?.timezone || "Asia/Kolkata";
+  document.getElementById("job-name").value = job?.name || "";
+  document.getElementById("job-desc").value = job?.description || "";
+  document.getElementById("job-type").value = job?.job_type || "http";
+  document.getElementById("job-timezone").value = tz;
+  document.getElementById("job-cron").value = job?.cron_expr || "*/5 * * * *";
+  document.getElementById("job-notify-on").value = job?.notify_on || "match";
+  document.getElementById("job-cooldown").value = job?.cooldown_minutes ?? 60;
+  document.getElementById("job-notify-error").checked = Boolean(job?.notify_on_error);
+  document.getElementById("job-enabled").checked = job ? Boolean(job.enabled) : true;
+  document.getElementById("job-publish-ha").checked = job ? job.publish_ha_entity !== false : true;
+  document.getElementById("job-fire-ha").checked = job ? job.fire_ha_event !== false : true;
+  document.getElementById("job-ha-event").value = job?.ha_event_name || "cron_scheduler_triggered";
+  document.getElementById("job-msg-title").value = job?.message_title || "Cron Alert: {{job_name}}";
+  document.getElementById("job-msg-template").value = job?.message_template || "{{summary}}\nTarget: {{target}}\nChecked at: {{timestamp}}";
+
+  const cfg = job?.config || {};
+  updateJobTypeFields(job?.job_type || "http", cfg.match_mode);
+  document.getElementById("job-url").value = cfg.url || "";
+  document.getElementById("job-method").value = cfg.method || "GET";
+  document.getElementById("job-css").value = cfg.css_selector || "";
+  document.getElementById("job-json-path").value = cfg.json_path || "";
+  document.getElementById("job-web-value").value = cfg.match_value || "";
+  document.getElementById("job-headers").value = cfg.headers ? JSON.stringify(cfg.headers) : "";
+
+  const renderJs = Boolean(cfg.render_js);
+  document.getElementById("job-render-js").checked = renderJs;
+  document.getElementById("playwright-extra").hidden = !renderJs;
+  document.getElementById("job-wait-selector").value = cfg.wait_for_selector || "";
+  document.getElementById("job-wait-ms").value = cfg.wait_ms ?? 1500;
+
+  document.getElementById("job-runtime").value = cfg.runtime || "python";
+  document.getElementById("job-cmd-timeout").value = cfg.timeout_seconds ?? 60;
+  document.getElementById("job-command").value = cfg.script || cfg.command || "";
+  document.getElementById("job-cmd-mode").value = cfg.match_mode || "exit_zero";
+  document.getElementById("job-cmd-value").value = cfg.match_value || "";
+  document.getElementById("job-reminder-msg").value = cfg.reminder_message || "";
+
+  populateJobChannelsCheckboxes(job?.channel_ids || []);
+  dialog.showModal();
+}
+
+function renderChannelDynamicFields(type, cfg = {}) {
+  const wrap = document.getElementById("ch-dynamic-fields");
+  if (type === "ha_notify") {
+    wrap.innerHTML = `
+      <div class="field">
+        <label for="ch-ha-service">Home Assistant Service *</label>
+        <input type="text" id="ch-ha-service" required value="${escapeHtml(cfg.service || "notify.notify")}" placeholder="notify.mobile_app_iphone">
+      </div>`;
+  } else if (type === "ha_persistent") {
+    wrap.innerHTML = `
+      <div class="field">
+        <label for="ch-ha-notif-id">Notification ID Prefix <span class="hint">(optional)</span></label>
+        <input type="text" id="ch-ha-notif-id" value="${escapeHtml(cfg.notification_id || "")}" placeholder="cron_scheduler">
+      </div>`;
+  } else if (type === "ha_service") {
+    const rawData = cfg.service_data ? JSON.stringify(cfg.service_data, null, 2) : '{\n  "entity_id": "script.my_alert"\n}';
+    wrap.innerHTML = `
+      <div class="form-grid">
+        <div class="field span-2">
+          <label for="ch-ha-any-service">Home Assistant Service *</label>
+          <input type="text" id="ch-ha-any-service" required value="${escapeHtml(cfg.service || "")}" placeholder="script.turn_on or light.turn_on">
+        </div>
+        <div class="field span-2">
+          <label for="ch-ha-service-data">Service Data JSON <span class="hint">(supports {{title}}, {{message}}, {{summary}})</span></label>
+          <textarea id="ch-ha-service-data" class="mono code-area" rows="4">${escapeHtml(rawData)}</textarea>
+        </div>
+      </div>`;
+  } else if (type === "ha_event") {
+    wrap.innerHTML = `
+      <div class="field">
+        <label for="ch-ha-event-name">Home Assistant Event Name *</label>
+        <input type="text" id="ch-ha-event-name" required value="${escapeHtml(cfg.event_name || "cron_scheduler_triggered")}" placeholder="cron_scheduler_triggered">
+      </div>`;
+  } else if (type === "webhook" || type === "ntfy") {
+    wrap.innerHTML = `
+      <div class="field">
+        <label for="ch-url">${type === "ntfy" ? "ntfy Topic URL *" : "Webhook URL *"}</label>
+        <input type="url" id="ch-url" required value="${escapeHtml(cfg.url || "")}" placeholder="${type === "ntfy" ? "https://ntfy.sh/my-home-alerts" : "https://example.com/webhook"}">
+      </div>`;
+  } else if (type === "discord" || type === "slack") {
+    wrap.innerHTML = `
+      <div class="field">
+        <label for="ch-webhook-url">Webhook URL *</label>
+        <input type="url" id="ch-webhook-url" required value="${escapeHtml(cfg.webhook_url || cfg.url || "")}" placeholder="https://...">
+      </div>`;
+  } else if (type === "telegram") {
+    wrap.innerHTML = `
+      <div class="form-grid">
+        <div class="field">
+          <label for="ch-tg-token">Bot Token *</label>
+          <input type="text" id="ch-tg-token" required value="${escapeHtml(cfg.bot_token || "")}" placeholder="123456:ABC...">
+        </div>
+        <div class="field">
+          <label for="ch-tg-chat">Chat ID *</label>
+          <input type="text" id="ch-tg-chat" required value="${escapeHtml(cfg.chat_id || "")}" placeholder="-100123456">
+        </div>
+      </div>`;
+  }
+}
+
+function openChannelDialog(ch = null) {
+  const dialog = document.getElementById("channel-dialog");
+  const form = document.getElementById("channel-form");
+  form.reset();
+  ErrorSync.resetForm(form);
+
+  document.getElementById("channel-dialog-title").textContent = ch ? "Edit Notification Channel" : "Add Notification Channel / HA Action";
+  document.getElementById("channel-id").value = ch?.id || "";
+  document.getElementById("channel-name").value = ch?.name || "";
+  document.getElementById("channel-type").value = ch?.channel_type || "ha_notify";
+  document.getElementById("channel-enabled").checked = ch ? Boolean(ch.enabled) : true;
+  document.getElementById("channel-default").checked = ch ? Boolean(ch.is_default) : true;
+  renderChannelDynamicFields(ch?.channel_type || "ha_notify", ch?.config || {});
+  dialog.showModal();
+}
+
+async function refreshAll() {
+  const [health, jobs, channels, runs] = await Promise.all([
+    apiFetch("health"),
+    apiFetch("jobs"),
+    apiFetch("channels"),
+    apiFetch("runs?limit=50"),
+  ]);
+  state.health = health;
+  state.jobs = jobs;
+  state.channels = channels;
+  state.runs = runs;
+  renderStats();
+  renderJobs();
+  renderChannels();
+  renderRuns();
+}
+
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.tab;
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.hidden = p.id !== `tab-${target}`;
+    });
+  });
+});
+
+document.getElementById("btn-new-job").addEventListener("click", () => openJobDialog());
+document.getElementById("btn-empty-new-job").addEventListener("click", () => openJobDialog());
+document.getElementById("btn-refresh-jobs").addEventListener("click", refreshAll);
+document.getElementById("btn-refresh-runs").addEventListener("click", refreshAll);
+document.getElementById("btn-new-channel").addEventListener("click", () => openChannelDialog());
+
+document.getElementById("job-type").addEventListener("change", (e) => {
+  updateJobTypeFields(e.target.value);
+});
+
+document.getElementById("job-render-js").addEventListener("change", (e) => {
+  document.getElementById("playwright-extra").hidden = !e.target.checked;
+});
+
+document.getElementById("channel-type").addEventListener("change", (e) => {
+  renderChannelDynamicFields(e.target.value, {});
+});
+
+document.querySelectorAll(".chip[data-cron]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    document.getElementById("job-cron").value = chip.dataset.cron;
+  });
+});
+
+document.getElementById("btn-preview-cron").addEventListener("click", async () => {
+  const box = document.getElementById("cron-preview-box");
+  try {
+    const res = await apiFetch("cron/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        cron_expr: document.getElementById("job-cron").value,
+        timezone: document.getElementById("job-timezone").value || "UTC",
+        count: 5,
+      }),
+    });
+    box.hidden = false;
+    box.innerHTML = `<strong>Next 5 runs:</strong><br>${res.next_runs.map((d) => escapeHtml(fmtDate(d))).join(" &bull; ")}`;
+  } catch (err) {
+    box.hidden = false;
+    box.textContent = `Invalid cron: ${err.message}`;
+  }
+});
+
+for (const [btnId, dlgId] of [
+  ["btn-close-job-dialog", "job-dialog"],
+  ["btn-cancel-job", "job-dialog"],
+  ["btn-close-channel-dialog", "channel-dialog"],
+  ["btn-cancel-channel", "channel-dialog"],
+  ["btn-close-templates", "templates-dialog"],
+  ["btn-close-history", "history-dialog"],
+]) {
+  document.getElementById(btnId).addEventListener("click", () => {
+    document.getElementById(dlgId).close("cancel");
+  });
+}
+
+document.querySelectorAll("dialog").forEach((dlg) => {
+  dlg.addEventListener("close", () => { dlg.returnValue = ""; });
+});
+
+document.getElementById("job-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (!form.checkValidity()) {
+    form.querySelector(":invalid")?.focus();
+    return;
+  }
+
+  const jobType = document.getElementById("job-type").value;
+  let config = {};
+  if (jobType === "http" || jobType === "api") {
+    let headersObj = undefined;
+    const rawHeaders = document.getElementById("job-headers").value.trim();
+    if (rawHeaders) {
+      try { headersObj = JSON.parse(rawHeaders); }
+      catch { showToast("Custom headers must be valid JSON.", "err"); return; }
+    }
+    config = {
+      url: document.getElementById("job-url").value.trim(),
+      method: document.getElementById("job-method").value,
+      match_mode: document.getElementById("job-web-mode").value,
+      match_value: document.getElementById("job-web-value").value.trim(),
+      ...(jobType === "http" ? {
+        css_selector: document.getElementById("job-css").value.trim(),
+        render_js: document.getElementById("job-render-js").checked,
+        wait_for_selector: document.getElementById("job-wait-selector").value.trim(),
+        wait_ms: Number(document.getElementById("job-wait-ms").value || 1500),
+      } : {}),
+      ...(jobType === "api" ? { json_path: document.getElementById("job-json-path").value.trim() } : {}),
+      ...(headersObj ? { headers: headersObj } : {}),
+    };
+  } else if (jobType === "command") {
+    config = {
+      runtime: document.getElementById("job-runtime").value,
+      script: document.getElementById("job-command").value,
+      command: document.getElementById("job-command").value,
+      timeout_seconds: Number(document.getElementById("job-cmd-timeout").value || 60),
+      match_mode: document.getElementById("job-cmd-mode").value,
+      match_value: document.getElementById("job-cmd-value").value.trim(),
+    };
+  } else {
+    config = {
+      reminder_message: document.getElementById("job-reminder-msg").value.trim(),
+    };
+  }
+
+  const channelIds = [...form.querySelectorAll('input[name="job_channel_id"]:checked')].map((el) => el.value);
+  const payload = {
+    name: document.getElementById("job-name").value.trim(),
+    description: document.getElementById("job-desc").value.trim(),
+    enabled: document.getElementById("job-enabled").checked,
+    job_type: jobType,
+    cron_expr: document.getElementById("job-cron").value.trim(),
+    timezone: document.getElementById("job-timezone").value.trim(),
+    config,
+    notify_on: document.getElementById("job-notify-on").value,
+    notify_on_error: document.getElementById("job-notify-error").checked,
+    cooldown_minutes: Number(document.getElementById("job-cooldown").value || 0),
+    channel_ids: channelIds,
+    publish_ha_entity: document.getElementById("job-publish-ha").checked,
+    fire_ha_event: document.getElementById("job-fire-ha").checked,
+    ha_event_name: document.getElementById("job-ha-event").value.trim() || "cron_scheduler_triggered",
+    message_title: document.getElementById("job-msg-title").value.trim(),
+    message_template: document.getElementById("job-msg-template").value.trim(),
+  };
+
+  const id = document.getElementById("job-id").value;
+  try {
+    if (id) await apiFetch(`jobs/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+    else await apiFetch("jobs", { method: "POST", body: JSON.stringify(payload) });
+    document.getElementById("job-dialog").close("saved");
+    await refreshAll();
+    showToast(id ? "Cron job updated." : "Cron job created.");
+  } catch (err) {
+    showToast(`Save failed: ${err.message}`, "err");
+  }
+});
+
+document.getElementById("channel-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (!form.checkValidity()) {
+    form.querySelector(":invalid")?.focus();
+    return;
+  }
+
+  const type = document.getElementById("channel-type").value;
+  const config = {};
+  if (type === "ha_notify") config.service = document.getElementById("ch-ha-service").value.trim();
+  else if (type === "ha_persistent") config.notification_id = document.getElementById("ch-ha-notif-id").value.trim();
+  else if (type === "ha_service") {
+    config.service = document.getElementById("ch-ha-any-service").value.trim();
+    const rawData = document.getElementById("ch-ha-service-data").value.trim();
+    if (rawData) {
+      try { config.service_data = JSON.parse(rawData); }
+      catch { showToast("Service data must be valid JSON.", "err"); return; }
+    }
+  } else if (type === "ha_event") config.event_name = document.getElementById("ch-ha-event-name").value.trim();
+  else if (type === "webhook" || type === "ntfy") config.url = document.getElementById("ch-url").value.trim();
+  else if (type === "discord" || type === "slack") config.webhook_url = document.getElementById("ch-webhook-url").value.trim();
+  else if (type === "telegram") {
+    config.bot_token = document.getElementById("ch-tg-token").value.trim();
+    config.chat_id = document.getElementById("ch-tg-chat").value.trim();
+  }
+
+  const payload = {
+    name: document.getElementById("channel-name").value.trim(),
+    channel_type: type,
+    enabled: document.getElementById("channel-enabled").checked,
+    is_default: document.getElementById("channel-default").checked,
+    config,
+  };
+  const id = document.getElementById("channel-id").value;
+  try {
+    if (id) await apiFetch(`channels/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+    else await apiFetch("channels", { method: "POST", body: JSON.stringify(payload) });
+    document.getElementById("channel-dialog").close("saved");
+    await refreshAll();
+    showToast("Notification channel saved.");
+  } catch (err) {
+    showToast(`Channel error: ${err.message}`, "err");
+  }
+});
+
+document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+  const job = state.jobs.find((j) => j.id === id);
+  if (!job) return;
+
+  try {
+    if (action === "toggle-job") {
+      await apiFetch(`jobs/${id}/toggle`, { method: "POST" });
+      await refreshAll();
+    } else if (action === "run-job") {
+      btn.disabled = true;
+      const run = await apiFetch(`jobs/${id}/run`, { method: "POST" });
+      await refreshAll();
+      showToast(`${job.name}: ${run.summary}`, run.status === "error" || run.status === "blocked" ? "warn" : "ok");
+    } else if (action === "edit-job") {
+      openJobDialog(job);
+    } else if (action === "delete-job") {
+      await apiFetch(`jobs/${id}`, { method: "DELETE" });
+      await refreshAll();
+      showToast(`Deleted "${job.name}".`);
+    } else if (action === "history-job") {
+      const runs = await apiFetch(`jobs/${id}/runs?limit=25`);
+      const content = document.getElementById("history-content");
+      document.getElementById("history-dialog-title").textContent = `Logs & HA Triggers: ${job.name}`;
+      const triggerYaml = `# Option A: Event trigger in Home Assistant Automations\ntrigger:\n  - platform: event\n    event_type: ${job.ha_event_name || "cron_scheduler_triggered"}\n    event_data:\n      job_slug: ${job.slug}\n      matched: true\n\n# Option B: Binary Sensor state trigger\ntrigger:\n  - platform: state\n    entity_id: ${job.ha_binary_sensor}\n    to: "on"`;
+
+      const runsHtml = runs.length
+        ? runs.map((r) => `
+          <div class="history-item">
+            <div class="template-top">
+              <strong>${fmtDate(r.started_at)} (${r.duration_ms} ms)</strong>
+              <div>${statusPill(r.status)} ${r.notified ? '<span class="pill pill-ok">Notified</span>' : ""}</div>
+            </div>
+            <p>${escapeHtml(r.summary)}</p>
+            ${r.error ? `<p class="error-msg" style="display:block">${escapeHtml(r.error)}</p>` : ""}
+            ${r.output_excerpt ? `<pre class="excerpt">${escapeHtml(r.output_excerpt)}</pre>` : ""}
+          </div>
+        `).join("")
+        : `<p class="muted">No runs recorded for this job yet.</p>`;
+
+      content.innerHTML = `
+        <div class="history-item">
+          <strong>Home Assistant Automation Triggers &amp; Entities</strong>
+          <p class="muted">Entities: <code>${escapeHtml(job.ha_binary_sensor)}</code> &bull; <code>${escapeHtml(job.ha_sensor)}</code></p>
+          <pre class="excerpt">${escapeHtml(triggerYaml)}</pre>
+        </div>
+        ${runsHtml}
+      `;
+      document.getElementById("history-dialog").showModal();
+    }
+  } catch (err) {
+    showToast(err.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("channels-tbody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+  const ch = state.channels.find((c) => c.id === id);
+  if (!ch) return;
+
+  try {
+    if (action === "test-channel") {
+      const res = await apiFetch(`channels/${id}/test`, { method: "POST" });
+      showToast(res.ok ? `Test sent via ${ch.name}: ${res.detail}` : `Test failed: ${res.detail}`, res.ok ? "ok" : "err");
+    } else if (action === "edit-channel") {
+      openChannelDialog(ch);
+    } else if (action === "delete-channel") {
+      await apiFetch(`channels/${id}`, { method: "DELETE" });
+      await refreshAll();
+      showToast(`Deleted channel "${ch.name}".`);
+    }
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+
+document.getElementById("btn-discover-ha").addEventListener("click", async () => {
+  const banner = document.getElementById("ha-services-banner");
+  try {
+    const res = await apiFetch("ha/services");
+    banner.hidden = false;
+    if (res.available && res.services.length) {
+      banner.innerHTML = `<strong>Discovered Home Assistant Services:</strong> <span class="mono">${res.services.map(escapeHtml).join(", ")}</span>`;
+    } else {
+      banner.textContent = res.error || "No Home Assistant notify services discovered.";
+    }
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+
+async function openTemplatesModal() {
+  if (!state.templates.length) {
+    state.templates = await apiFetch("templates");
+  }
+  const list = document.getElementById("templates-list");
+  list.innerHTML = state.templates.map((t) => `
+    <div class="template-card">
+      <div class="template-top">
+        <div>
+          <h3>${escapeHtml(t.name)}</h3>
+          <span class="pill pill-muted">${escapeHtml(t.badge)}</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-template-id="${escapeHtml(t.id)}">Use Template</button>
+      </div>
+      <p class="muted">${escapeHtml(t.summary)}</p>
+    </div>
+  `).join("");
+  document.getElementById("templates-dialog").showModal();
+}
+
+document.getElementById("btn-open-templates").addEventListener("click", openTemplatesModal);
+document.getElementById("btn-empty-templates").addEventListener("click", openTemplatesModal);
+
+document.getElementById("templates-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-template-id]");
+  if (!btn) return;
+  const tpl = state.templates.find((t) => t.id === btn.dataset.templateId);
+  if (!tpl) return;
+  document.getElementById("templates-dialog").close();
+  openJobDialog(tpl.payload);
+});
+
+ErrorSync.init();
+refreshAll().catch((err) => showToast(`Failed to load scheduler: ${err.message}`, "err"));
