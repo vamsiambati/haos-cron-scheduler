@@ -396,6 +396,36 @@ const CodeEditor = (() => {
   return { init, refresh };
 })();
 
+let toastReturnFocusEl = null;
+
+function isPopoverOpen(el) {
+  try {
+    return el.matches(":popover-open");
+  } catch {
+    return el.classList.contains(":popover-open");
+  }
+}
+
+function syncToastRegionVisibility(region) {
+  if (region.children.length > 0) {
+    let shown = false;
+    if (typeof region.showPopover === "function") {
+      try {
+        if (!isPopoverOpen(region)) region.showPopover();
+        shown = true;
+      } catch { }
+    }
+    if (!shown) region.classList.add("is-open");
+  } else {
+    if (typeof region.hidePopover === "function") {
+      try {
+        if (isPopoverOpen(region)) region.hidePopover();
+      } catch { }
+    }
+    region.classList.remove("is-open", ":popover-open");
+  }
+}
+
 function showToast(message, variant = "ok", timeoutMs = 4500) {
   if (document.querySelector("dialog[open]")) {
     const announcer = document.getElementById("aria-announcer");
@@ -403,9 +433,12 @@ function showToast(message, variant = "ok", timeoutMs = 4500) {
     return;
   }
   const region = document.getElementById("toast-region");
+  if (!region.children.length && document.activeElement && !region.contains(document.activeElement)) {
+    toastReturnFocusEl = document.activeElement;
+  }
+
   const toast = document.createElement("div");
   toast.className = `toast toast-${variant}`;
-  toast.setAttribute("popover", "manual");
 
   const text = document.createElement("span");
   text.textContent = message;
@@ -416,15 +449,28 @@ function showToast(message, variant = "ok", timeoutMs = 4500) {
   closeBtn.setAttribute("aria-label", "Dismiss notification");
   closeBtn.textContent = "×";
 
+  let timer;
+  let removed = false;
   const removeToast = () => {
-    try { toast.hidePopover?.(); } catch { }
+    if (removed) return;
+    removed = true;
+    clearTimeout(timer);
+    const wasFocused = toast.contains(document.activeElement);
+    const sibling = toast.nextElementSibling || toast.previousElementSibling;
     toast.remove();
+    syncToastRegionVisibility(region);
+    if (wasFocused) {
+      const nextFocus = sibling?.querySelector("button")
+        || (toastReturnFocusEl?.isConnected ? toastReturnFocusEl : null);
+      nextFocus?.focus?.();
+    }
+    if (!region.children.length) toastReturnFocusEl = null;
   };
   closeBtn.addEventListener("click", removeToast);
 
   toast.append(text, closeBtn);
   region.append(toast);
-  try { toast.showPopover?.(); } catch { }
+  syncToastRegionVisibility(region);
 
   if ("ariaNotify" in document) {
     try { document.ariaNotify(message); } catch { }
@@ -433,9 +479,11 @@ function showToast(message, variant = "ok", timeoutMs = 4500) {
     if (announcer) announcer.textContent = message;
   }
 
-  let timer = setTimeout(removeToast, timeoutMs);
+  timer = setTimeout(removeToast, timeoutMs);
   toast.addEventListener("focusin", () => clearTimeout(timer));
-  toast.addEventListener("focusout", () => { timer = setTimeout(removeToast, 2500); });
+  toast.addEventListener("focusout", () => {
+    if (!removed) timer = setTimeout(removeToast, 2500);
+  });
 }
 
 async function apiFetch(path, options = {}) {
