@@ -118,7 +118,10 @@
       <section id="tab-runs" class="tab-panel" hidden>
         <div class="panel-header">
           <h2 id="runs-table-caption">Recent Execution History</h2>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-runs">Refresh</button>
+          <div class="panel-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-runs">Refresh</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-clear-runs">Clear History</button>
+          </div>
         </div>
 
         <div id="runs-table-wrap" tabindex="0" role="region" aria-labelledby="runs-table-caption" class="table-wrapper">
@@ -132,6 +135,7 @@
                 <th>Notified</th>
                 <th>Summary</th>
                 <th>Duration</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody id="runs-tbody"></tbody>

@@ -174,6 +174,18 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
             raise HTTPException(status_code=404, detail="Run not found")
         return run
 
+    @app.delete("/api/runs/{run_id}")
+    async def delete_run(run_id: str):
+        if not db.delete_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"deleted": True}
+
+    @app.delete("/api/runs")
+    async def clear_runs(job_id: Optional[str] = None):
+        if job_id and not db.get_job(job_id):
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"deleted": db.clear_runs(job_id=job_id)}
+
     @app.get("/api/jobs/{job_id}/runs", response_model=List[JobRunOut])
     async def list_job_runs(job_id: str, limit: int = Query(default=30, ge=1, le=200)):
         if not db.get_job(job_id):

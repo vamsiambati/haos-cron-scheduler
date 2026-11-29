@@ -5,7 +5,7 @@ const BASE_URL = baseHref.endsWith("/") ? baseHref : `${baseHref}/`;
 const apiUrl = (path) => new URL(`api/${path.replace(/^\/+/, "")}`, BASE_URL).href;
 
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
-  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => { });
 }
 
 if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -417,17 +417,17 @@ function showToast(message, variant = "ok", timeoutMs = 4500) {
   closeBtn.textContent = "×";
 
   const removeToast = () => {
-    try { toast.hidePopover?.(); } catch {}
+    try { toast.hidePopover?.(); } catch { }
     toast.remove();
   };
   closeBtn.addEventListener("click", removeToast);
 
   toast.append(text, closeBtn);
   region.append(toast);
-  try { toast.showPopover?.(); } catch {}
+  try { toast.showPopover?.(); } catch { }
 
   if ("ariaNotify" in document) {
-    try { document.ariaNotify(message); } catch {}
+    try { document.ariaNotify(message); } catch { }
   } else {
     const announcer = document.getElementById("aria-announcer");
     if (announcer) announcer.textContent = message;
@@ -558,7 +558,7 @@ function renderJobs() {
         <td>
           <div class="action-row">
             ${runBtnHtml}
-            <button type="button" class="btn btn-sm btn-secondary" data-action="history-job" data-id="${job.id}">Logs / Triggers</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="history-job" data-id="${job.id}">Logs</button>
             <button type="button" class="btn btn-sm btn-secondary" data-action="edit-job" data-id="${job.id}">Edit</button>
             <button type="button" class="btn btn-sm btn-danger" data-action="delete-job" data-id="${job.id}">Delete</button>
           </div>
@@ -577,7 +577,7 @@ function renderChannels() {
       <tr>
         <th scope="row">${escapeHtml(ch.name)}</th>
         <td><span class="pill pill-muted">${escapeHtml(ch.channel_type)}</span></td>
-        <td class="mono">${escapeHtml(target)}</td>
+        <td class="mono cell-target" title="${escapeHtml(target)}">${escapeHtml(target)}</td>
         <td>${ch.is_default ? "Default" : "Optional"}</td>
         <td>${ch.enabled ? '<span class="pill pill-ok">Enabled</span>' : '<span class="pill pill-muted">Disabled</span>'}</td>
         <td>
@@ -696,8 +696,10 @@ document.getElementById("runs-tbody").addEventListener("toggle", async (e) => {
 
 function renderRuns({ background = false } = {}) {
   const tbody = document.getElementById("runs-tbody");
+  const clearBtn = document.getElementById("btn-clear-runs");
+  if (clearBtn) clearBtn.disabled = !state.runs.length;
   if (!state.runs.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">No job executions recorded yet.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">No job executions recorded yet.</td></tr>`;
     return;
   }
   // A background poll must not rebuild the table while the user reads an expanded run (keeps scroll and
@@ -712,6 +714,7 @@ function renderRuns({ background = false } = {}) {
       <td>${run.notified ? '<span class="pill pill-ok">Sent</span>' : "No"}</td>
       <td>${escapeHtml(run.summary)}${run.error ? `<span class="cell-sub">${escapeHtml(run.error)}</span>` : ""}${renderLazyRunDetails(run)}</td>
       <td>${run.duration_ms} ms</td>
+      <td><button type="button" class="btn btn-sm btn-danger" data-action="delete-run" data-id="${run.id}">Delete</button></td>
     </tr>
   `).join("");
   expanded.forEach((id) => {
@@ -1017,7 +1020,7 @@ function scheduleAutoRefresh() {
   const delayMs = anyRunning ? 2500 : 15000;
   state.pollTimer = setTimeout(() => {
     if (!document.hidden && !document.querySelector("dialog[open]")) {
-      refreshAll({ background: true }).catch(() => {});
+      refreshAll({ background: true }).catch(() => { });
     } else {
       scheduleAutoRefresh();
     }
@@ -1060,6 +1063,32 @@ document.getElementById("btn-new-job").addEventListener("click", () => openJobDi
 document.getElementById("btn-empty-new-job").addEventListener("click", () => openJobDialog());
 document.getElementById("btn-refresh-jobs").addEventListener("click", refreshAll);
 document.getElementById("btn-refresh-runs").addEventListener("click", refreshAll);
+document.getElementById("btn-clear-runs").addEventListener("click", async () => {
+  if (!state.runs.length) return;
+  try {
+    const res = await apiFetch("runs", { method: "DELETE" });
+    state.runDetails = {};
+    await refreshAll();
+    showToast(`Cleared ${res.deleted ?? 0} run history item(s).`);
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+});
+document.getElementById("runs-tbody").addEventListener("click", async (e) => {
+  const btn = e.target.closest('button[data-action="delete-run"]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  btn.disabled = true;
+  try {
+    await apiFetch(`runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (state.runDetails) delete state.runDetails[id];
+    await refreshAll();
+    showToast("Run deleted.");
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, "err");
+  }
+});
 document.getElementById("btn-new-channel").addEventListener("click", () => openChannelDialog());
 
 document.getElementById("job-type").addEventListener("change", (e) => {
@@ -1323,6 +1352,71 @@ document.getElementById("channel-form").addEventListener("submit", async (e) => 
   }
 });
 
+async function openJobHistoryDialog(job) {
+  const runs = await apiFetch(`jobs/${job.id}/runs?limit=25`);
+  const content = document.getElementById("history-content");
+  document.getElementById("history-dialog-title").textContent = `Logs & HA Triggers: ${job.name}`;
+  const triggerYaml = `# Option A: Event trigger in Home Assistant Automations\ntrigger:\n  - platform: event\n    event_type: ${job.ha_event_name || "watchalert_triggered"}\n    event_data:\n      job_slug: ${job.slug}\n      matched: true\n\n# Option B: Binary Sensor state trigger\ntrigger:\n  - platform: state\n    entity_id: ${job.ha_binary_sensor}\n    to: "on"`;
+
+  const runsHtml = runs.length
+    ? runs.map((r) => `
+      <div class="history-item">
+        <div class="template-top">
+          <strong>${fmtDate(r.started_at)} (${r.duration_ms} ms)</strong>
+          <div class="action-row">
+            ${statusPill(r.status)} ${r.notified ? '<span class="pill pill-ok">Notified</span>' : ""}
+            <button type="button" class="btn btn-sm btn-danger" data-action="delete-history-run" data-run-id="${r.id}" data-job-id="${job.id}">Delete</button>
+          </div>
+        </div>
+        <p>${escapeHtml(r.summary)}</p>
+        ${r.error ? `<p class="error-msg" style="display:block">${escapeHtml(r.error)}</p>` : ""}
+        ${r.output_excerpt ? `<pre class="excerpt">${escapeHtml(r.output_excerpt)}</pre>` : ""}
+        ${renderRunDetails(r.details)}
+      </div>
+    `).join("")
+    : `<p class="muted">No runs recorded for this job yet.</p>`;
+
+  content.innerHTML = `
+    <div class="history-item">
+      <div class="template-top">
+        <strong>Home Assistant Automation Triggers &amp; Entities</strong>
+        ${runs.length ? `<button type="button" class="btn btn-sm btn-danger" data-action="clear-job-runs" data-job-id="${job.id}">Clear Job Logs</button>` : ""}
+      </div>
+      <p class="muted">Entities: <code>${escapeHtml(job.ha_binary_sensor)}</code> &bull; <code>${escapeHtml(job.ha_sensor)}</code></p>
+      <pre class="excerpt">${escapeHtml(triggerYaml)}</pre>
+    </div>
+    ${runsHtml}
+  `;
+  const dlg = document.getElementById("history-dialog");
+  if (!dlg.open) dlg.showModal();
+}
+
+document.getElementById("history-content").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const { action, runId, jobId } = btn.dataset;
+  const job = state.jobs.find((j) => j.id === jobId);
+  btn.disabled = true;
+  try {
+    if (action === "delete-history-run" && runId) {
+      await apiFetch(`runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+      if (state.runDetails) delete state.runDetails[runId];
+      await refreshAll();
+      if (job) await openJobHistoryDialog(job);
+      showToast("Run deleted.");
+    } else if (action === "clear-job-runs" && jobId) {
+      const res = await apiFetch(`runs?job_id=${encodeURIComponent(jobId)}`, { method: "DELETE" });
+      state.runDetails = {};
+      await refreshAll();
+      if (job) await openJobHistoryDialog(job);
+      showToast(`Cleared ${res.deleted ?? 0} log item(s).`);
+    }
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, "err");
+  }
+});
+
 document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-action]");
   if (!btn) return;
@@ -1354,35 +1448,7 @@ document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
       await refreshAll();
       showToast(`Deleted "${job.name}".`);
     } else if (action === "history-job") {
-      const runs = await apiFetch(`jobs/${id}/runs?limit=25`);
-      const content = document.getElementById("history-content");
-      document.getElementById("history-dialog-title").textContent = `Logs & HA Triggers: ${job.name}`;
-      const triggerYaml = `# Option A: Event trigger in Home Assistant Automations\ntrigger:\n  - platform: event\n    event_type: ${job.ha_event_name || "watchalert_triggered"}\n    event_data:\n      job_slug: ${job.slug}\n      matched: true\n\n# Option B: Binary Sensor state trigger\ntrigger:\n  - platform: state\n    entity_id: ${job.ha_binary_sensor}\n    to: "on"`;
-
-      const runsHtml = runs.length
-        ? runs.map((r) => `
-          <div class="history-item">
-            <div class="template-top">
-              <strong>${fmtDate(r.started_at)} (${r.duration_ms} ms)</strong>
-              <div>${statusPill(r.status)} ${r.notified ? '<span class="pill pill-ok">Notified</span>' : ""}</div>
-            </div>
-            <p>${escapeHtml(r.summary)}</p>
-            ${r.error ? `<p class="error-msg" style="display:block">${escapeHtml(r.error)}</p>` : ""}
-            ${r.output_excerpt ? `<pre class="excerpt">${escapeHtml(r.output_excerpt)}</pre>` : ""}
-            ${renderRunDetails(r.details)}
-          </div>
-        `).join("")
-        : `<p class="muted">No runs recorded for this job yet.</p>`;
-
-      content.innerHTML = `
-        <div class="history-item">
-          <strong>Home Assistant Automation Triggers &amp; Entities</strong>
-          <p class="muted">Entities: <code>${escapeHtml(job.ha_binary_sensor)}</code> &bull; <code>${escapeHtml(job.ha_sensor)}</code></p>
-          <pre class="excerpt">${escapeHtml(triggerYaml)}</pre>
-        </div>
-        ${runsHtml}
-      `;
-      document.getElementById("history-dialog").showModal();
+      await openJobHistoryDialog(job);
     }
   } catch (err) {
     showToast(err.message, "err");

@@ -511,6 +511,19 @@ class SchedulerDB:
                 ).fetchall()
             return [self._run_row(r, include_details) for r in rows]
 
+    def delete_run(self, run_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM job_runs WHERE id = ?", (run_id,))
+            return cur.rowcount > 0
+
+    def clear_runs(self, job_id: Optional[str] = None) -> int:
+        with self._lock, self._connect() as conn:
+            if job_id:
+                cur = conn.execute("DELETE FROM job_runs WHERE job_id = ?", (job_id,))
+            else:
+                cur = conn.execute("DELETE FROM job_runs")
+            return cur.rowcount
+
     # --- Channels ---
 
     def list_channels(self) -> List[Dict[str, Any]]:

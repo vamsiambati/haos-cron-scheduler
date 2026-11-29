@@ -1271,6 +1271,52 @@ class WebhookCustomizationTests(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_delete_single_and_clear_run_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "runs_del.db")
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
+            client = TestClient(create_app(db_path=db_path, start_scheduler=False))
+            try:
+                j1 = client.post("/api/jobs", json={
+                    "name": "Job One", "job_type": "reminder", "cron_expr": "0 9 * * *",
+                    "config": {"reminder_message": "one"},
+                }).json()
+                j2 = client.post("/api/jobs", json={
+                    "name": "Job Two", "job_type": "reminder", "cron_expr": "0 9 * * *",
+                    "config": {"reminder_message": "two"},
+                }).json()
+
+                r1 = client.post(f"/api/jobs/{j1['id']}/run").json()
+                client.post(f"/api/jobs/{j1['id']}/run")
+                client.post(f"/api/jobs/{j2['id']}/run")
+                self.assertEqual(len(client.get("/api/runs").json()), 3)
+
+                # Delete single run
+                del_one = client.delete(f"/api/runs/{r1['id']}")
+                self.assertEqual(del_one.status_code, 200)
+                self.assertEqual(del_one.json(), {"deleted": True})
+                self.assertEqual(client.delete(f"/api/runs/{r1['id']}").status_code, 404)
+                self.assertEqual(len(client.get("/api/runs").json()), 2)
+
+                # Clear runs for one job only
+                del_j1 = client.delete(f"/api/runs?job_id={j1['id']}")
+                self.assertEqual(del_j1.status_code, 200)
+                self.assertEqual(del_j1.json(), {"deleted": 1})
+                remaining = client.get("/api/runs").json()
+                self.assertEqual(len(remaining), 1)
+                self.assertEqual(remaining[0]["job_id"], j2["id"])
+
+                # Clear all remaining runs
+                del_all = client.delete("/api/runs")
+                self.assertEqual(del_all.status_code, 200)
+                self.assertEqual(del_all.json(), {"deleted": 1})
+                self.assertEqual(client.get("/api/runs").json(), [])
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

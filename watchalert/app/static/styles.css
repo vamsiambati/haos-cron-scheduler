@@ -380,6 +380,35 @@ tbody th {
   font-size: 0.82rem;
 }
 
+.cell-target {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#channels-table td:last-child,
+#runs-table td:last-child {
+  white-space: nowrap;
+  width: 1%;
+}
+
+#channels-table .action-row {
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 680px) {
+  .cell-target {
+    max-width: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  #channels-table .action-row {
+    flex-wrap: wrap;
+  }
+}
+
 /* Resizable Code Editor */
 .code-editor {
   --code-font-size: 0.85rem;
