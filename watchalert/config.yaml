@@ -1,5 +1,5 @@
 name: "WatchAlert"
-version: "1.1.19"
+version: "1.1.20"
 slug: "watchalert"
 description: "Watch websites and APIs on a schedule (HTTP + headless Chromium JS rendering, JSON APIs, Python/Bash scripts, reminders) with Home Assistant native event triggers, entity states, and multi-channel notifications."
 arch:

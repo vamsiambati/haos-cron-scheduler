@@ -76,7 +76,7 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
         # Version the asset URLs and disable caching of the page so browsers (and HA Ingress) never pair
         # a new index.html with a stale app.js after an add-on update.
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        for asset in ("static/app.js", "static/styles.css"):
+        for asset in ("static/app.js", "static/styles.css", "static/icon.png"):
             html = html.replace(f'"{asset}"', f'"{asset}?v={__version__}"')
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
