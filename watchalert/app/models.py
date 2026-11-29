@@ -1,4 +1,4 @@
-"""Pydantic schemas and validation models for Cron Scheduler & Notifier."""
+"""Pydantic schemas and validation models for WatchAlert."""
 
 from __future__ import annotations
 
@@ -36,14 +36,14 @@ class JobPayload(BaseModel):
     notify_on_error: bool = False
     cooldown_minutes: int = Field(default=60, ge=0, le=43200)
     channel_ids: List[str] = Field(default_factory=list)
-    message_title: str = Field(default="Cron Alert: {{job_name}}", max_length=200)
+    message_title: str = Field(default="WatchAlert: {{job_name}}", max_length=200)
     message_template: str = Field(
         default="{{summary}}\nTarget: {{target}}\nChecked at: {{timestamp}}",
         max_length=2000,
     )
     publish_ha_entity: bool = True
     fire_ha_event: bool = True
-    ha_event_name: str = Field(default="cron_scheduler_triggered", min_length=1, max_length=80)
+    ha_event_name: str = Field(default="watchalert_triggered", min_length=1, max_length=80)
 
     @field_validator("cron_expr")
     @classmethod

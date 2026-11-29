@@ -263,7 +263,7 @@ async def fire_ha_job_event(
     if not token:
         return False
 
-    ev_name = (event_name or "cron_scheduler_triggered").strip()
+    ev_name = (event_name or "watchalert_triggered").strip()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -406,7 +406,7 @@ class NotificationDispatcher:
         base_url, token = get_supervisor_settings()
         if not token:
             return False, "SUPERVISOR_TOKEN is not available in this environment"
-        ev_name = (cfg.get("event_name") or "cron_scheduler_triggered").strip()
+        ev_name = (cfg.get("event_name") or "watchalert_triggered").strip()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         payload = {**context, "title": title, "message": message}
         async with httpx.AsyncClient(timeout=self.timeout) as client:

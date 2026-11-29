@@ -401,7 +401,7 @@ class JobExecutor:
         if result.matched or (result.status in ("error", "blocked") and job.get("notify_on_error")) or force_notify_test:
             await fire_ha_job_event(
                 job=job,
-                event_name=job.get("ha_event_name") or "cron_scheduler_triggered",
+                event_name=job.get("ha_event_name") or "watchalert_triggered",
                 event_data={
                     "job_id": job["id"],
                     "job_name": job["name"],
@@ -1137,7 +1137,7 @@ class JobExecutor:
             "payload": payload_str,
             "timestamp": timestamp,
         }
-        title = result.custom_title or render_template(job.get("message_title") or "Cron Alert: {{job_name}}", context)
+        title = result.custom_title or render_template(job.get("message_title") or "WatchAlert: {{job_name}}", context)
         message = result.custom_message or render_template(job.get("message_template") or "{{summary}}", context)
 
         overrides = (job.get("config") or {}).get("webhook_overrides") or {}
@@ -1184,7 +1184,7 @@ class SchedulerEngine:
             return
         self._stop_event.clear()
         self._refresh_next_runs()
-        self._task = asyncio.create_task(self._loop(), name="cron-scheduler-loop")
+        self._task = asyncio.create_task(self._loop(), name="watchalert-loop")
         logger.info("Scheduler engine started")
 
     async def stop(self) -> None:

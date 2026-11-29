@@ -1,6 +1,6 @@
 """Bullions.co.in rate scraper: fetch gold (24K/22K/18K) and silver (999) rates for Telegram & Webhook.
 
-Paste into a Cron Scheduler "Custom Code" job (runtime: Python 3) and edit the settings below.
+Paste into a WatchAlert "Custom Code" job (runtime: Python 3) and edit the settings below.
 Attach a Webhook channel (`POST`) with header `{"x-webhook-secret": "YOUR_APP_SECRET"}` and body `{{payload}}`,
 and/or a Telegram channel using `{{summary}}` in Notification Body.
 

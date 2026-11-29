@@ -1,4 +1,4 @@
-/* Cron Scheduler & Notifier Web UI (Home Assistant Ingress compatible) */
+/* WatchAlert Web UI (Home Assistant Ingress compatible) */
 
 const baseHref = window.location.href.split("#")[0].split("?")[0];
 const BASE_URL = baseHref.endsWith("/") ? baseHref : `${baseHref}/`;
@@ -854,7 +854,7 @@ function openJobDialog(job = null) {
   document.getElementById("cron-preview-box").hidden = true;
 
   const isEdit = Boolean(job && job.id);
-  document.getElementById("job-dialog-title").textContent = isEdit ? "Edit Cron Job" : "New Cron Job";
+  document.getElementById("job-dialog-title").textContent = isEdit ? "Edit Job" : "New Job";
   document.getElementById("job-id").value = isEdit ? job.id : "";
 
   const tz = job?.timezone || state.health?.timezone || "Asia/Kolkata";
@@ -869,8 +869,8 @@ function openJobDialog(job = null) {
   document.getElementById("job-enabled").checked = job ? Boolean(job.enabled) : true;
   document.getElementById("job-publish-ha").checked = job ? job.publish_ha_entity !== false : true;
   document.getElementById("job-fire-ha").checked = job ? job.fire_ha_event !== false : true;
-  document.getElementById("job-ha-event").value = job?.ha_event_name || "cron_scheduler_triggered";
-  document.getElementById("job-msg-title").value = job?.message_title || "Cron Alert: {{job_name}}";
+  document.getElementById("job-ha-event").value = job?.ha_event_name || "watchalert_triggered";
+  document.getElementById("job-msg-title").value = job?.message_title || "WatchAlert: {{job_name}}";
   document.getElementById("job-msg-template").value = job?.message_template || "{{summary}}\nTarget: {{target}}\nChecked at: {{timestamp}}";
 
   const cfg = job?.config || {};
@@ -916,7 +916,7 @@ function renderChannelDynamicFields(type, cfg = {}) {
     wrap.innerHTML = `
       <div class="field">
         <label for="ch-ha-notif-id">Notification ID Prefix <span class="hint">(optional)</span></label>
-        <input type="text" id="ch-ha-notif-id" value="${escapeHtml(cfg.notification_id || "")}" placeholder="cron_scheduler">
+        <input type="text" id="ch-ha-notif-id" value="${escapeHtml(cfg.notification_id || "")}" placeholder="watchalert">
       </div>`;
   } else if (type === "ha_service") {
     const rawData = cfg.service_data ? JSON.stringify(cfg.service_data, null, 2) : '{\n  "entity_id": "script.my_alert"\n}';
@@ -935,7 +935,7 @@ function renderChannelDynamicFields(type, cfg = {}) {
     wrap.innerHTML = `
       <div class="field">
         <label for="ch-ha-event-name">Home Assistant Event Name *</label>
-        <input type="text" id="ch-ha-event-name" required value="${escapeHtml(cfg.event_name || "cron_scheduler_triggered")}" placeholder="cron_scheduler_triggered">
+        <input type="text" id="ch-ha-event-name" required value="${escapeHtml(cfg.event_name || "watchalert_triggered")}" placeholder="watchalert_triggered">
       </div>`;
   } else if (type === "webhook") {
     const method = (cfg.method || "POST").toUpperCase() === "GET" ? "GET" : "POST";
@@ -1242,7 +1242,7 @@ document.getElementById("job-form").addEventListener("submit", async (e) => {
     channel_ids: channelIds,
     publish_ha_entity: document.getElementById("job-publish-ha").checked,
     fire_ha_event: document.getElementById("job-fire-ha").checked,
-    ha_event_name: document.getElementById("job-ha-event").value.trim() || "cron_scheduler_triggered",
+    ha_event_name: document.getElementById("job-ha-event").value.trim() || "watchalert_triggered",
     message_title: document.getElementById("job-msg-title").value.trim(),
     message_template: document.getElementById("job-msg-template").value.trim(),
   };
@@ -1253,7 +1253,7 @@ document.getElementById("job-form").addEventListener("submit", async (e) => {
     else await apiFetch("jobs", { method: "POST", body: JSON.stringify(payload) });
     document.getElementById("job-dialog").close("saved");
     await refreshAll();
-    showToast(id ? "Cron job updated." : "Cron job created.");
+    showToast(id ? "Job updated." : "Job created.");
   } catch (err) {
     showToast(`Save failed: ${err.message}`, "err");
   }
@@ -1357,7 +1357,7 @@ document.getElementById("jobs-tbody").addEventListener("click", async (e) => {
       const runs = await apiFetch(`jobs/${id}/runs?limit=25`);
       const content = document.getElementById("history-content");
       document.getElementById("history-dialog-title").textContent = `Logs & HA Triggers: ${job.name}`;
-      const triggerYaml = `# Option A: Event trigger in Home Assistant Automations\ntrigger:\n  - platform: event\n    event_type: ${job.ha_event_name || "cron_scheduler_triggered"}\n    event_data:\n      job_slug: ${job.slug}\n      matched: true\n\n# Option B: Binary Sensor state trigger\ntrigger:\n  - platform: state\n    entity_id: ${job.ha_binary_sensor}\n    to: "on"`;
+      const triggerYaml = `# Option A: Event trigger in Home Assistant Automations\ntrigger:\n  - platform: event\n    event_type: ${job.ha_event_name || "watchalert_triggered"}\n    event_data:\n      job_slug: ${job.slug}\n      matched: true\n\n# Option B: Binary Sensor state trigger\ntrigger:\n  - platform: state\n    entity_id: ${job.ha_binary_sensor}\n    to: "on"`;
 
       const runsHtml = runs.length
         ? runs.map((r) => `

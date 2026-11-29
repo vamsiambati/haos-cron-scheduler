@@ -34,7 +34,7 @@ if [ -f "/usr/share/zoneinfo/$TZ" ]; then
     echo "$TZ" > /etc/timezone || true
 fi
 
-echo "[scheduler] Starting Cron Scheduler & Notifier (TZ=$TZ, log_level=$SCHEDULER_LOG_LEVEL)"
+echo "[scheduler] Starting WatchAlert (TZ=$TZ, log_level=$SCHEDULER_LOG_LEVEL)"
 
 exec uvicorn app.main:app \
     --host 0.0.0.0 \

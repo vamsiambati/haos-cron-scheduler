@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop hook: ensure cron_scheduler version is bumped once per uncommitted change set."""
+"""Stop hook: ensure watchalert version is bumped once per uncommitted change set."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ import sys
 from pathlib import Path
 
 
-CONFIG_REL = "cron_scheduler/config.yaml"
-INIT_REL = "cron_scheduler/app/__init__.py"
+ADDON_DIR = "watchalert"
+CONFIG_REL = "watchalert/config.yaml"
+INIT_REL = "watchalert/app/__init__.py"
 CONFIG_VER_RE = re.compile(r'^(version:\s*")(\d+\.\d+\.\d+)(")', re.MULTILINE)
 INIT_VER_RE = re.compile(r'^(__version__\s*=\s*")(\d+\.\d+\.\d+)(")', re.MULTILINE)
 
@@ -59,7 +60,7 @@ def main() -> None:
         print("{}")
         return
 
-    status = _git(repo_root, "status", "--porcelain", "--", "cron_scheduler")
+    status = _git(repo_root, "status", "--porcelain", "--", ADDON_DIR)
     if status.returncode != 0 or not status.stdout.strip():
         print("{}")
         return

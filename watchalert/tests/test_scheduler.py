@@ -1,4 +1,4 @@
-"""Automated unit and integration tests for Cron Scheduler & Notifier."""
+"""Automated unit and integration tests for WatchAlert."""
 
 from __future__ import annotations
 
@@ -215,7 +215,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
 
         html_page = self.client.get("/")
         self.assertEqual(html_page.status_code, 200)
-        self.assertIn("Cron Scheduler", html_page.text)
+        self.assertIn("WatchAlert", html_page.text)
 
         tpls = self.client.get("/api/templates").json()
         self.assertGreaterEqual(len(tpls), 5)
@@ -278,13 +278,13 @@ class SchedulerIntegrationTests(unittest.TestCase):
                 "cooldown_minutes": 60,
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
             },
         )
         self.assertEqual(job_resp.status_code, 201)
         job_data = job_resp.json()
         job_id = job_data["id"]
-        self.assertEqual(job_data["ha_binary_sensor"], "binary_sensor.cron_scheduler_dolby_cinema_check")
+        self.assertEqual(job_data["ha_binary_sensor"], "binary_sensor.watchalert_dolby_cinema_check")
 
         # Run 1: No match -> updates HA entities to off/ok, does NOT notify or fire match event
         run1 = self.client.post(f"/api/jobs/{job_id}/run").json()
@@ -305,7 +305,7 @@ class SchedulerIntegrationTests(unittest.TestCase):
         self.assertTrue(any(c["path"] == "/core/api/services/notify/notify" for c in MockServerState.received_ha_calls))
         self.assertTrue(any(c["path"] == "/core/api/services/script/cinema_alert" for c in MockServerState.received_ha_calls))
         self.assertEqual(len(MockServerState.received_ha_events), 1)
-        self.assertEqual(MockServerState.received_ha_events[0]["path"], "/core/api/events/cron_scheduler_triggered")
+        self.assertEqual(MockServerState.received_ha_events[0]["path"], "/core/api/events/watchalert_triggered")
         self.assertEqual(MockServerState.received_ha_events[0]["payload"]["job_slug"], "dolby_cinema_check")
 
         # Run 3: Within 60m cooldown -> matches again, does NOT duplicate webhook notification

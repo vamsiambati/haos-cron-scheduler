@@ -131,7 +131,7 @@ class SchedulerDB:
                     message_template TEXT NOT NULL,
                     publish_ha_entity INTEGER NOT NULL DEFAULT 1,
                     fire_ha_event INTEGER NOT NULL DEFAULT 1,
-                    ha_event_name TEXT NOT NULL DEFAULT 'cron_scheduler_triggered',
+                    ha_event_name TEXT NOT NULL DEFAULT 'watchalert_triggered',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     last_run_at TEXT,
@@ -170,7 +170,7 @@ class SchedulerDB:
             if "fire_ha_event" not in existing_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN fire_ha_event INTEGER NOT NULL DEFAULT 1")
             if "ha_event_name" not in existing_cols:
-                conn.execute("ALTER TABLE jobs ADD COLUMN ha_event_name TEXT NOT NULL DEFAULT 'cron_scheduler_triggered'")
+                conn.execute("ALTER TABLE jobs ADD COLUMN ha_event_name TEXT NOT NULL DEFAULT 'watchalert_triggered'")
             run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(job_runs)").fetchall()}
             if "details" not in run_cols:
                 conn.execute("ALTER TABLE job_runs ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
@@ -202,8 +202,8 @@ class SchedulerDB:
         return {
             "id": row["id"],
             "slug": slug,
-            "ha_binary_sensor": f"binary_sensor.cron_scheduler_{slug}",
-            "ha_sensor": f"sensor.cron_scheduler_{slug}",
+            "ha_binary_sensor": f"binary_sensor.watchalert_{slug}",
+            "ha_sensor": f"sensor.watchalert_{slug}",
             "name": row["name"],
             "description": row["description"],
             "enabled": bool(row["enabled"]),
@@ -219,7 +219,7 @@ class SchedulerDB:
             "message_template": row["message_template"],
             "publish_ha_entity": bool(row["publish_ha_entity"]),
             "fire_ha_event": bool(row["fire_ha_event"]),
-            "ha_event_name": row["ha_event_name"] or "cron_scheduler_triggered",
+            "ha_event_name": row["ha_event_name"] or "watchalert_triggered",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "last_run_at": row["last_run_at"],

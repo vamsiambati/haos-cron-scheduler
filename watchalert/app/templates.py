@@ -1,4 +1,4 @@
-"""Starter cron job templates for quick setup in the UI."""
+"""Starter WatchAlert job templates for quick setup in the UI."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "Available: {{job_name}}",
                 "message_template": "{{summary}}\nOpen: {{target}}\nChecked at: {{timestamp}}",
             },
@@ -70,7 +70,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "{{#if matched}}Tickets Opened{{else}}Tickets Not Opened{{/if}}: {{job_name}}",
                 "message_template": "{{summary}}\n\nBook here: {{target}}",
             },
@@ -100,7 +100,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "{{job_name}}",
                 "message_template": "{{summary}}\n\nSource: {{target}}",
             },
@@ -142,7 +142,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "{{job_name}}",
                 "message_template": "{{summary}}\n{{excerpt}}",
             },
@@ -173,7 +173,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "API Update: {{job_name}}",
                 "message_template": "{{summary}}\nEndpoint: {{target}}",
             },
@@ -199,7 +199,7 @@ def get_job_templates(default_tz: str = "UTC") -> List[Dict[str, Any]]:
                 "channel_ids": [],
                 "publish_ha_entity": True,
                 "fire_ha_event": True,
-                "ha_event_name": "cron_scheduler_triggered",
+                "ha_event_name": "watchalert_triggered",
                 "message_title": "{{job_name}}",
                 "message_template": "{{summary}}",
             },

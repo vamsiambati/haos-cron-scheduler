@@ -1,4 +1,4 @@
-"""FastAPI application for Cron Scheduler & Notifier Home Assistant Add-on."""
+"""FastAPI application for WatchAlert Home Assistant Add-on."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _default_db_path() -> str:
         return env_path
     if os.path.isdir("/data") and os.access("/data", os.W_OK):
         return "/data/scheduler.db"
-    return os.path.join(tempfile.gettempdir(), "haos_cron_scheduler", "scheduler.db")
+    return os.path.join(tempfile.gettempdir(), "haos_watchalert", "scheduler.db")
 
 
 def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> FastAPI:
@@ -61,7 +61,7 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
                 await engine.stop()
 
     app = FastAPI(
-        title="Cron Scheduler & Notifier",
+        title="WatchAlert",
         version=__version__,
         lifespan=lifespan,
     )
@@ -210,7 +210,7 @@ def create_app(db_path: Optional[str] = None, start_scheduler: bool = True) -> F
             raise HTTPException(status_code=404, detail="Channel not found")
         ok, detail = await dispatcher.send_to_channel(
             ch,
-            title="Cron Scheduler Test Notification",
+            title="WatchAlert Test Notification",
             message="Your notification channel is configured and working.",
             context={
                 "job_id": "test",

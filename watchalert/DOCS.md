@@ -1,6 +1,6 @@
-# Cron Scheduler & Notifier
+# WatchAlert
 
-Schedule cron jobs every 5 minutes (or any cron schedule), render JS/SSR webpages with headless Chromium (Playwright), run arbitrary Python/Bash code, and trigger native Home Assistant events, entities, and notifications.
+Watch websites, APIs, scripts, and reminders on any schedule—render JS/SSR webpages with headless Chromium (Playwright), run Python/Bash code, and trigger native Home Assistant events, entities, and multi-channel notifications.
 
 ## Configuration
 
@@ -9,8 +9,8 @@ Schedule cron jobs every 5 minutes (or any cron schedule), render JS/SSR webpage
 | `timezone` | `Asia/Kolkata` | IANA timezone used when evaluating cron expressions (unless overridden per job). |
 | `log_level` | `info` | Uvicorn & scheduler log verbosity (`debug`, `info`, `warning`, `error`). |
 | `default_ha_notify_service` | `notify.notify` | Default Home Assistant notification service (e.g., `notify.mobile_app_pixel_8`). |
-| `publish_ha_entities` | `true` | Automatically update `binary_sensor.cron_scheduler_<slug>` and `sensor.cron_scheduler_<slug>` in Home Assistant. |
-| `fire_ha_events` | `true` | Automatically fire `cron_scheduler_triggered` events in Home Assistant when a job matches. |
+| `publish_ha_entities` | `true` | Automatically update `binary_sensor.watchalert_<slug>` and `sensor.watchalert_<slug>` in Home Assistant. |
+| `fire_ha_events` | `true` | Automatically fire `watchalert_triggered` events in Home Assistant when a job matches. |
 | `request_timeout_seconds` | `25` | Default HTTP/Playwright timeout for webpage/API checks. |
 | `command_timeout_seconds` | `60` | Default execution timeout for Python/Bash/shell jobs. |
 
@@ -54,16 +54,16 @@ Schedule cron jobs every 5 minutes (or any cron schedule), render JS/SSR webpage
 
 Each job has its own **Home Assistant Triggers & Entities** settings (active when `homeassistant_api: true` and the global `publish_ha_entities` / `fire_ha_events` add-on options are enabled). They are separate from notification channels such as Telegram—disabling them does not stop the job or its notifications.
 
-### 1. Sync HA entities (`binary_sensor.cron_scheduler_*` & `sensor.cron_scheduler_*`)
+### 1. Sync HA entities (`binary_sensor.watchalert_*` & `sensor.watchalert_*`)
 When enabled, every run creates or updates two live entities in Home Assistant (**Settings → Devices & services → Entities** / **Developer tools → States**):
-- **`binary_sensor.cron_scheduler_<job_slug>`**: `on` when `matched` is true, `off` otherwise (`device_class` is `problem` on `error`/`blocked`, otherwise `running`).
-- **`sensor.cron_scheduler_<job_slug>`**: `matched`, `ok`, `blocked`, or `error`.
+- **`binary_sensor.watchalert_<job_slug>`**: `on` when `matched` is true, `off` otherwise (`device_class` is `problem` on `error`/`blocked`, otherwise `running`).
+- **`sensor.watchalert_<job_slug>`**: `matched`, `ok`, `blocked`, or `error`.
 - **Attributes on both entities**: `friendly_name`, `job_id`, `job_type`, `cron_expr`, `status`, `matched`, `summary` (up to 255 chars), `target` (up to 255 chars), `last_run`, and `excerpt` (up to 500 chars).
 - **Automatic cleanup**: Unchecking **Sync HA entities** or deleting the job automatically removes both entities from Home Assistant (`DELETE /core/api/states/...`).
-- **When to use it**: Leave it **on** to show job status on Home Assistant dashboards or trigger automations when a state changes (e.g. `binary_sensor.cron_scheduler_<slug>` changing from `off` to `on`). Turn it **off** if you only want Telegram/notification alerts and no extra entities in Home Assistant.
+- **When to use it**: Leave it **on** to show job status on Home Assistant dashboards or trigger automations when a state changes (e.g. `binary_sensor.watchalert_<slug>` changing from `off` to `on`). Turn it **off** if you only want Telegram/notification alerts and no extra entities in Home Assistant.
 
 ### 2. Fire HA Automation Event on match & HA Event Type
-When enabled, the add-on emits an event on the Home Assistant event bus (default event type: `cron_scheduler_triggered`, customizable per job via **HA Event Type**) **only when**:
+When enabled, the add-on emits an event on the Home Assistant event bus (default event type: `watchalert_triggered`, customizable per job via **HA Event Type**) **only when**:
 - the job matches (`matched: true`), **or**
 - the run ends in `error`/`blocked` and **Also notify if check errors or gets blocked** is enabled, **or**
 - you click **Test** on the job.
@@ -75,7 +75,7 @@ When enabled, the add-on emits an event on the Home Assistant event bus (default
   # Option A: Event trigger (fires on every match)
   trigger:
     - platform: event
-      event_type: cron_scheduler_triggered
+      event_type: watchalert_triggered
       event_data:
         job_slug: avengers_doomsday_dolby_cinema
         matched: true
@@ -83,7 +83,7 @@ When enabled, the add-on emits an event on the Home Assistant event bus (default
   # Option B: Binary sensor state trigger (fires when Sync HA entities changes off -> on)
   trigger:
     - platform: state
-      entity_id: binary_sensor.cron_scheduler_avengers_doomsday_dolby_cinema
+      entity_id: binary_sensor.watchalert_avengers_doomsday_dolby_cinema
       to: "on"
   ```
 

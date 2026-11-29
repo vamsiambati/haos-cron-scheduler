@@ -4,22 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Cron Scheduler &amp; Notifier</title>
+  <title>WatchAlert</title>
   <link rel="stylesheet" href="static/styles.css">
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-brand">
-        <div class="brand-mark" aria-hidden="true">⏰</div>
+        <div class="brand-mark" aria-hidden="true">🔔</div>
         <div>
-          <h1>Cron Scheduler &amp; Notifier</h1>
+          <h1>WatchAlert</h1>
           <p class="subtitle">Home Assistant Add-on &bull; <span id="ha-status-pill" class="pill pill-muted">Checking status…</span></p>
         </div>
       </div>
       <div class="topbar-actions">
         <button type="button" class="btn btn-secondary" id="btn-open-templates">Templates</button>
-        <button type="button" class="btn btn-primary" id="btn-new-job">+ New Cron Job</button>
+        <button type="button" class="btn btn-primary" id="btn-new-job">+ New Job</button>
       </div>
     </header>
 
@@ -43,8 +43,8 @@
     </section>
 
     <nav class="tabs" aria-label="Primary sections">
-      <button type="button" class="tab-btn is-active" data-tab="jobs" aria-selected="true">Cron Jobs</button>
-      <button type="button" class="tab-btn" data-tab="channels" aria-selected="false">Notification Channels &amp; Actions</button>
+      <button type="button" class="tab-btn is-active" data-tab="jobs" aria-selected="true">Scheduled Jobs</button>
+      <button type="button" class="tab-btn" data-tab="channels" aria-selected="false">Channels</button>
       <button type="button" class="tab-btn" data-tab="runs" aria-selected="false">Execution History</button>
     </nav>
 
@@ -57,8 +57,8 @@
         </div>
 
         <div id="jobs-empty" class="empty-state" hidden>
-          <p>No cron jobs configured yet.</p>
-          <p class="muted">Run HTTP/Playwright monitors, JSON API pollers, custom Python/Bash code, or reminders every 5 minutes or on any cron schedule.</p>
+          <p>No jobs configured yet.</p>
+          <p class="muted">Run HTTP/Playwright monitors, JSON API pollers, custom Python/Bash code, or reminders every 5 minutes or on any schedule.</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-secondary" id="btn-empty-templates">Browse Templates</button>
             <button type="button" class="btn btn-primary" id="btn-empty-new-job">Create First Job</button>
@@ -67,7 +67,7 @@
 
         <div id="jobs-table-wrap" tabindex="0" role="region" aria-labelledby="jobs-table-caption" class="table-wrapper">
           <table id="jobs-table">
-            <caption class="visually-hidden">Scheduled cron jobs</caption>
+            <caption class="visually-hidden">Scheduled jobs</caption>
             <thead>
               <tr>
                 <th>Job &amp; HA Entity</th>
@@ -86,7 +86,7 @@
       <!-- CHANNELS TAB -->
       <section id="tab-channels" class="tab-panel" hidden>
         <div class="panel-header">
-          <h2 id="channels-table-caption">Notification Channels &amp; HA Actions</h2>
+          <h2 id="channels-table-caption">Channels</h2>
           <div class="panel-actions">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-discover-ha">Discover HA Services</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-new-channel">+ Add Channel</button>
@@ -97,7 +97,7 @@
 
         <div id="channels-table-wrap" tabindex="0" role="region" aria-labelledby="channels-table-caption" class="table-wrapper">
           <table id="channels-table">
-            <caption class="visually-hidden">Configured notification channels</caption>
+            <caption class="visually-hidden">Configured channels</caption>
             <thead>
               <tr>
                 <th>Channel</th>
@@ -143,7 +143,7 @@
   <!-- JOB MODAL -->
   <dialog id="job-dialog" aria-labelledby="job-dialog-title" closedby="closerequest">
     <div class="dialog-header">
-      <h1 id="job-dialog-title">New Cron Job</h1>
+      <h1 id="job-dialog-title">New Job</h1>
       <button type="button" class="icon-btn" id="btn-close-job-dialog" aria-label="Close dialog">&times;</button>
     </div>
     <form id="job-form" novalidate>
@@ -167,7 +167,7 @@
             <option value="http">Webpage / HTTP (+ Playwright JS/SSR)</option>
             <option value="api">JSON / REST API Poller</option>
             <option value="command">Custom Code / Script (Python, Bash, Shell)</option>
-            <option value="reminder">Cron Reminder</option>
+            <option value="reminder">Scheduled Reminder</option>
           </select>
         </div>
 
@@ -187,19 +187,19 @@
         </div>
 
         <div class="field span-2">
-          <label for="job-cron">Cron Expression * <span class="hint">(e.g. */5 * * * *, @every 5m, @hourly, @daily)</span></label>
+          <label for="job-cron">Schedule * <span class="hint">(e.g. */5 * * * *, @every 5m, @hourly, @daily)</span></label>
           <div class="inline-row">
             <input type="text" id="job-cron" required placeholder="*/5 * * * *" data-error="job-cron-err">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-preview-cron">Preview Runs</button>
           </div>
-          <div class="preset-chips" aria-label="Cron presets">
+          <div class="preset-chips" aria-label="Schedule presets">
             <button type="button" class="chip" data-cron="*/5 * * * *">Every 5m</button>
             <button type="button" class="chip" data-cron="*/15 * * * *">Every 15m</button>
             <button type="button" class="chip" data-cron="0 * * * *">Hourly</button>
             <button type="button" class="chip" data-cron="0 9 * * *">Daily 09:00</button>
             <button type="button" class="chip" data-cron="0 20 * * 2">Tue 20:00</button>
           </div>
-          <span id="job-cron-err" class="error-msg">Enter a valid 5-field cron expression or @every 5m alias.</span>
+          <span id="job-cron-err" class="error-msg">Enter a valid 5-field schedule or @every 5m alias.</span>
           <div id="cron-preview-box" class="preview-box" hidden></div>
         </div>
       </div>
@@ -363,7 +363,7 @@
         <legend>Home Assistant Triggers &amp; Entities</legend>
         <div class="form-grid">
           <div class="field span-2">
-            <label class="checkbox-label"><input type="checkbox" id="job-publish-ha" checked> Sync HA entities (<code>binary_sensor.cron_scheduler_*</code> &amp; <code>sensor.cron_scheduler_*</code>)</label>
+            <label class="checkbox-label"><input type="checkbox" id="job-publish-ha" checked> Sync HA entities (<code>binary_sensor.watchalert_*</code> &amp; <code>sensor.watchalert_*</code>)</label>
             <span class="hint">Updates Home Assistant sensor states on every run (<code>on</code>/<code>off</code>, status, and summary) for dashboards or state triggers. Removed automatically when disabled or deleted.</span>
           </div>
           <div class="field span-2">
@@ -371,8 +371,8 @@
             <span class="hint">Sends an event on the Home Assistant event bus only when the check matches (or errors when error alerts are enabled) to trigger HA Automations.</span>
           </div>
           <div class="field span-2">
-            <label for="job-ha-event">HA Event Type <span class="hint">(event name to listen for in HA Automations; default: <code>cron_scheduler_triggered</code>)</span></label>
-            <input type="text" id="job-ha-event" value="cron_scheduler_triggered" placeholder="cron_scheduler_triggered">
+            <label for="job-ha-event">HA Event Type <span class="hint">(event name to listen for in HA Automations; default: <code>watchalert_triggered</code>)</span></label>
+            <input type="text" id="job-ha-event" value="watchalert_triggered" placeholder="watchalert_triggered">
           </div>
         </div>
       </fieldset>
@@ -405,7 +405,7 @@
           <div id="job-webhook-overrides" class="field span-2" hidden></div>
           <div class="field span-2">
             <label for="job-msg-title">Notification Title <span class="hint">(supports {{job_name}}, {{#if matched}}...{{else}}...{{/if}})</span></label>
-            <input type="text" id="job-msg-title" value="Cron Alert: {{job_name}}">
+            <input type="text" id="job-msg-title" value="WatchAlert: {{job_name}}">
           </div>
           <div class="field span-2">
             <label for="job-msg-template">Notification Body <span class="hint">(placeholders: {{job_name}}, {{summary}}, {{target}}, {{status}}, {{timestamp}})</span></label>

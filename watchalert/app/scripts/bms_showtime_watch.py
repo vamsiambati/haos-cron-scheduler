@@ -1,6 +1,6 @@
 """BookMyShow showtime watch: alert when a movie opens for booking in a given format on given dates.
 
-Paste into a Cron Scheduler "Custom Code" job (runtime: Python 3) and edit the settings below.
+Paste into a WatchAlert "Custom Code" job (runtime: Python 3) and edit the settings below.
 
 How it decides
 - Each date's cinema page (…/buytickets/<VENUE>/<YYYYMMDD>) embeds the show list as JSON in
